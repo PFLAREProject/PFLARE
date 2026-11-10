@@ -445,7 +445,7 @@ int main(int argc, char **argv)
   KSP           ksp_ms, ksp_seq;
   PC            pc_ms, pc_seq;
   DM            da;
-  Mat           L, A_ms, A_fr, A_seq, Dshift, B, Y, Y2, X_ms, X_fr;
+  Mat           L, A_ms, A_fr, A_seq, Dshift, D_zero, B, Y, Y2, X_ms, X_fr;
   Vec           x, b, d_vec, col, y;
   PetscRandom   rand;
   PetscInt      n = 50, k = MAX_SHIFTS, j, i, its_seq[MAX_SHIFTS], its_ms[MAX_SHIFTS], max_extra_its = 1, n_applies = 0, n_reps = 5, frozen_max_it = 300, its_fr[MAX_SHIFTS], local_rows, global_rows;
@@ -539,9 +539,11 @@ int main(int argc, char **argv)
   // ~~~~~~~~~~~~
   // A multi-shift with zero shifts has to match the PCMG block apply
   // ~~~~~~~~~~~~
+  // The shifts are referenced rather than copied, so they get a block of their own
   PetscCall(PCMatApply(pc_ms, B, Y2));
-  PetscCall(MatZeroEntries(Y));
-  PetscCall(PCAIRSetMultiShift(pc_ms, Y));
+  PetscCall(MatDuplicate(Dshift, MAT_DO_NOT_COPY_VALUES, &D_zero));
+  PetscCall(MatZeroEntries(D_zero));
+  PetscCall(PCAIRSetMultiShift(pc_ms, D_zero));
   PetscCall(PCMatApply(pc_ms, B, Y));
   PetscCall(BlockDiff(Y, Y2, &rel_zero));
 
@@ -549,6 +551,7 @@ int main(int argc, char **argv)
   // Column j of the multi-shift has to match PCApply after a diagonal update to L + D_j
   // ~~~~~~~~~~~~
   PetscCall(PCAIRSetMultiShift(pc_ms, Dshift));
+  PetscCall(MatDestroy(&D_zero));
   PetscCall(PCMatApply(pc_ms, B, Y));
   for (j = 0; j < k; j++) {
     PetscCall(MatDenseGetColumnVecRead(Dshift, j, &col));

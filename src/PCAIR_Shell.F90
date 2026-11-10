@@ -230,14 +230,21 @@ module pcair_shell
       PetscInt :: petsc_level
       PetscErrorCode :: ierr
       type(tMat) :: shell
+      type(tVec) :: diag_vec
       ! ~~~~~~
 
       if (pc_air_data%air_data%options%symmetric) return
       no_levels = pc_air_data%air_data%no_levels
       allocate(pc_air_data%air_data%ms_restrict_shell(no_levels))
       do our_level = 1, no_levels - 1
+         ! The current diagonal of A_ff, the shell keeps its own reference
+         call MatCreateVecs(pc_air_data%air_data%A_ff(our_level), PETSC_NULL_VEC, diag_vec, ierr)
+         call MatGetDiagonal(pc_air_data%air_data%A_ff(our_level), diag_vec, ierr)
          call create_multishift_restrictor_c(pc_air_data%air_data%restrictors(our_level)%v, &
-                  pc_air_data%air_data%ms_rscale(our_level)%v, shell%v, error_int)
+                  pc_air_data%air_data%ms_shift_f(our_level)%v, &
+                  pc_air_data%air_data%diag_update_base_aff(our_level)%v, diag_vec%v, &
+                  pc_air_data%air_data%is_fine_index(our_level)%v, shell%v, error_int)
+         call VecDestroy(diag_vec, ierr)
          if (error_int /= 0) then
             print *, "Failed to create the multi-shift restrictor"
             call MPI_Abort(MPI_COMM_WORLD, MPI_ERR_OTHER, errorcode)

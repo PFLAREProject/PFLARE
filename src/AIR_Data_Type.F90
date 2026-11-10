@@ -416,13 +416,14 @@ module air_data_type
       ! Column j of a block apply is preconditioned for Pmat_base + diag(ms_dshift(:,j))
       ! ~~~~~~~~~~~~~~~~~~~~~~
       logical :: multishift_active = .FALSE.
-      ! Copy of the dense n x k block of shifts relative to the base pmat
+      ! A reference (not a copy) to the user's dense n x k block of shifts relative to the
+      ! base pmat, only kept so the multi-shift can be recomputed after a diagonal update
       type(tMat) :: ms_dshift
       ! Per level dense blocks, n_f x k (n_c x k for _c), index no_levels is the coarsest:
-      ! ms_shift_f : the shifted diagonal minus the current diagonal of A_ff
-      ! ms_recip_f : the reciprocal of the shifted diagonal of A_ff (diagonally scaled polys only)
-      ! ms_rscale  : full level size, the per column F point scaling of R (one at C points)
-      type(tMat), allocatable, dimension(:) :: ms_shift_f, ms_recip_f, ms_shift_c, ms_recip_c, ms_rscale
+      ! the shifted diagonal minus the current diagonal of A_ff (A_cc)
+      ! These are all we store per column - the reciprocals of the shifted diagonals and
+      ! the per column scaling of R are computed from them where they are used
+      type(tMat), allocatable, dimension(:) :: ms_shift_f, ms_shift_c
       ! The matshell restrictors swapped into the PCMG that do the per column R scaling
       type(tMat), allocatable, dimension(:) :: ms_restrict_shell
 

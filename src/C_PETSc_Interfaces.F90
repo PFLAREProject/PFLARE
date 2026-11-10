@@ -64,10 +64,11 @@ module c_petsc_interfaces
          integer(c_int) :: flag
       end subroutine c_PCGetStructureFlag
 
-      subroutine create_multishift_restrictor_c(R_array, C_array, shell_array, error_code) &
+      subroutine create_multishift_restrictor_c(R_array, S_array, base_array, diag_array, is_array, &
+               shell_array, error_code) &
          bind(c, name="create_multishift_restrictor_c")
          use iso_c_binding
-         integer(c_long_long) :: R_array, C_array, shell_array
+         integer(c_long_long) :: R_array, S_array, base_array, diag_array, is_array, shell_array
          integer(c_int) :: error_code
       end subroutine create_multishift_restrictor_c
  

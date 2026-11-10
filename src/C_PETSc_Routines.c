@@ -419,14 +419,21 @@ PETSC_INTERN PetscErrorCode MatGetDiagonalOnly_c(Mat *A, int *diag_only)
 // A matshell that wraps the restrictor R of a level so that PCMG can do the multi-shift
 // restriction itself. MatMult (and friends) are just R, which is what the single rhs
 // cycle uses. A product with a dense block B (which is what MatMatRestrict, and hence
-// the PCMG block cycle, calls) instead gives R (Cscale .* B), where Cscale is the dense
-// block of per column F point scalings of R, so column j is restricted with R^(j)
+// the PCMG block cycle, calls) instead gives R (C .* B), where C is the per column
+// scaling of the F point columns of R (one on the C points), so column j is restricted
+// with R^(j). C is computed from the shifts as it is applied rather than stored:
+// at the F point i, column j, C = min(1, base_i / (diag_i + S_ij)) / min(1, base_i / diag_i)
+// where base is the diagonal of A_ff the hierarchy was built with, diag the current one
+// and S the n_f x k block of shifts relative to the current A_ff
 // No change to PETSc is needed, MatShellSetMatProductOperation does the plumbing
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 typedef struct {
-   Mat R, Cscale;
-   // Work blocks, W = Cscale .* B and RW = R W, built on the first product
+   Mat R, S;
+   Vec base, diag;
+   // The F points of the level, in global numbering, all of them local
+   IS  is_fine;
+   // Work blocks, W = C .* B and RW = R W, built on the first product
    Mat W, RW;
 } MultiShiftRestrictCtx;
 
@@ -468,7 +475,10 @@ static PetscErrorCode MSR_Destroy(Mat S)
    PetscFunctionBegin;
    PetscCall(MatShellGetContext(S, &ctx));
    PetscCall(MatDestroy(&ctx->R));
-   PetscCall(MatDestroy(&ctx->Cscale));
+   PetscCall(MatDestroy(&ctx->S));
+   PetscCall(VecDestroy(&ctx->base));
+   PetscCall(VecDestroy(&ctx->diag));
+   PetscCall(ISDestroy(&ctx->is_fine));
    if (ctx->W) PetscCall(MatProductClear(ctx->RW));
    PetscCall(MatDestroy(&ctx->RW));
    PetscCall(MatDestroy(&ctx->W));
@@ -476,13 +486,15 @@ static PetscErrorCode MSR_Destroy(Mat S)
    PetscFunctionReturn(PETSC_SUCCESS);
 }
 
-// C = R (Cscale .* B)
+// C = R (scaling .* B)
 static PetscErrorCode MSR_ProductNumeric(Mat S, Mat B, Mat C, void *data)
 {
    MultiShiftRestrictCtx *ctx;
    PetscScalar *w;
-   const PetscScalar *c;
-   PetscInt m, k, ldw, ldc, i, j;
+   const PetscScalar *s, *base, *diag;
+   const PetscInt *f_idx;
+   PetscInt n_f, k, ldw, lds, rstart, i, j, row;
+   PetscReal c_cur, c_j;
    PetscBool same = PETSC_FALSE;
 
    PetscFunctionBegin;
@@ -507,24 +519,42 @@ static PetscErrorCode MSR_ProductNumeric(Mat S, Mat B, Mat C, void *data)
       PetscCall(MatProductSetFromOptions(ctx->RW));
       PetscCall(MatProductSymbolic(ctx->RW));
    }
-   // W = Cscale .* B, on the host for this prototype
+   // W = B, then scale the F rows, on the host for this prototype
    PetscCall(MatCopy(B, ctx->W, SAME_NONZERO_PATTERN));
-   PetscCall(MatGetLocalSize(ctx->W, &m, NULL));
-   PetscCall(MatGetSize(ctx->W, NULL, &k));
-   PetscCall(MatDenseGetLDA(ctx->W, &ldw));
-   PetscCall(MatDenseGetLDA(ctx->Cscale, &ldc));
-   PetscCall(MatDenseGetArray(ctx->W, &w));
-   PetscCall(MatDenseGetArrayRead(ctx->Cscale, &c));
-   for (j = 0; j < k; j++)
-      for (i = 0; i < m; i++) w[i + j * ldw] *= c[i + j * ldc];
-   PetscCall(MatDenseRestoreArrayRead(ctx->Cscale, &c));
-   PetscCall(MatDenseRestoreArray(ctx->W, &w));
+   PetscCall(ISGetLocalSize(ctx->is_fine, &n_f));
+   if (n_f > 0) {
+      PetscCall(MatGetSize(ctx->W, NULL, &k));
+      PetscCall(MatGetOwnershipRange(ctx->W, &rstart, NULL));
+      PetscCall(MatDenseGetLDA(ctx->W, &ldw));
+      PetscCall(MatDenseGetLDA(ctx->S, &lds));
+      PetscCall(ISGetIndices(ctx->is_fine, &f_idx));
+      PetscCall(VecGetArrayRead(ctx->base, &base));
+      PetscCall(VecGetArrayRead(ctx->diag, &diag));
+      PetscCall(MatDenseGetArray(ctx->W, &w));
+      PetscCall(MatDenseGetArrayRead(ctx->S, &s));
+      for (i = 0; i < n_f; i++) {
+         row = f_idx[i] - rstart;
+         c_cur = PetscMin(1.0, PetscRealPart(base[i] / diag[i]));
+         for (j = 0; j < k; j++) {
+            c_j = PetscMin(1.0, PetscRealPart(base[i] / (diag[i] + s[i + j * lds])));
+            w[row + j * ldw] *= c_j / c_cur;
+         }
+      }
+      PetscCall(MatDenseRestoreArrayRead(ctx->S, &s));
+      PetscCall(MatDenseRestoreArray(ctx->W, &w));
+      PetscCall(VecRestoreArrayRead(ctx->diag, &diag));
+      PetscCall(VecRestoreArrayRead(ctx->base, &base));
+      PetscCall(ISRestoreIndices(ctx->is_fine, &f_idx));
+   }
    PetscCall(MatProductNumeric(ctx->RW));
    PetscCall(MatCopy(ctx->RW, C, SAME_NONZERO_PATTERN));
    PetscFunctionReturn(PETSC_SUCCESS);
 }
 
-PETSC_INTERN void create_multishift_restrictor_c(Mat *R, Mat *Cscale, Mat *shell, int *error_code)
+// R is the restrictor of the level, S the n_f x k block of shifts relative to the current A_ff,
+// base and diag the base and current diagonals of A_ff and is_fine the F points of the level
+// The shell takes its own references to all of them
+PETSC_INTERN void create_multishift_restrictor_c(Mat *R, Mat *S, Vec *base, Vec *diag, IS *is_fine, Mat *shell, int *error_code)
 {
    PetscErrorCode ierr;
    MultiShiftRestrictCtx *ctx;
@@ -534,9 +564,15 @@ PETSC_INTERN void create_multishift_restrictor_c(Mat *R, Mat *Cscale, Mat *shell
    *error_code = 0;
    ierr = PetscNew(&ctx); if (ierr) { *error_code = (int)ierr; return; }
    ctx->R = *R;
-   ctx->Cscale = *Cscale;
+   ctx->S = *S;
+   ctx->base = *base;
+   ctx->diag = *diag;
+   ctx->is_fine = *is_fine;
    ierr = PetscObjectReference((PetscObject)ctx->R); if (ierr) { *error_code = (int)ierr; return; }
-   ierr = PetscObjectReference((PetscObject)ctx->Cscale); if (ierr) { *error_code = (int)ierr; return; }
+   ierr = PetscObjectReference((PetscObject)ctx->S); if (ierr) { *error_code = (int)ierr; return; }
+   ierr = PetscObjectReference((PetscObject)ctx->base); if (ierr) { *error_code = (int)ierr; return; }
+   ierr = PetscObjectReference((PetscObject)ctx->diag); if (ierr) { *error_code = (int)ierr; return; }
+   ierr = PetscObjectReference((PetscObject)ctx->is_fine); if (ierr) { *error_code = (int)ierr; return; }
    ierr = MatGetLocalSize(*R, &m, &n); if (ierr) { *error_code = (int)ierr; return; }
    ierr = MatGetSize(*R, &M, &N); if (ierr) { *error_code = (int)ierr; return; }
    ierr = MatCreateShell(PetscObjectComm((PetscObject)*R), m, n, M, N, ctx, shell); if (ierr) { *error_code = (int)ierr; return; }

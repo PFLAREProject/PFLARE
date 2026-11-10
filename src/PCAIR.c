@@ -2911,6 +2911,8 @@ PETSC_EXTERN PetscErrorCode PCAIRSetDiagUpdate(PC pc, PetscBool input_bool)
   Column j gets the hierarchy a diagonal update (`PCAIRSetDiagUpdate()`) with `-pc_air_reuse_poly_coeffs` to
   Pmat_base + D_j would give. Requires `-pc_air_matrix_free_polys` and `-pc_air_coarsest_matrix_free_polys`.
   The multi-shift is recomputed after any later diagonal update and cleared by a rebuild. `PCApply()` is unaffected.
+  `Dshift` is referenced, not copied, so don't change its values while the multi-shift is set; call
+  `PCAIRSetMultiShift()` again after changing them.
 
 .seealso: [](ch_ksp), `PCAIR`, `PCAIRSetDiagUpdate()`, `PCMatApply()`
 @*/

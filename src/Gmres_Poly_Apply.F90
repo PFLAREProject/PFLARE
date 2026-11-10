@@ -549,7 +549,7 @@ module gmres_poly_apply
 ! -------------------------------------------------------------------------------------------------------------------------------
 
    subroutine petsc_horner_block(mat_ctx, x_mat, y_mat, recip_diag, &
-                  neumann_inner, block_applied, shift_mat, recip_mat)
+                  neumann_inner, block_applied, shift_mat)
 
       ! Uses a horner iteration to apply
       ! y_mat = (coeff(1) + coeff(2) * B + coeff(3) * B^2 + ...) x_mat
@@ -574,9 +574,10 @@ module gmres_poly_apply
 
       ! Multi-shift (see AIR_MultiShift.F90): if shift_mat is present, column j of the
       ! block is instead acted on by the shifted matrix A + diag(shift_mat(:,j)), ie
-      ! every product A cur becomes A cur + shift_mat .* cur. If recip_mat is present
-      ! the diagonal scaling is per column too, D_j^-1 = recip_mat(:,j), and it is used
-      ! in place of recip_diag (which must still be non-null to say we are scaled)
+      ! every product A cur becomes A cur + shift_mat .* cur. If the polynomial is
+      ! diagonally scaled the scaling is per column too, 1 / (diag(A) + shift_mat(:,j)),
+      ! computed from the diagonal in the matshell context (recip_diag is only used to
+      ! say we are scaled)
 
       ! block_applied comes back false (with y_mat untouched) if the block of rhs we've
       ! been given has no product with mat, so the caller can fall back to a column by
@@ -591,7 +592,7 @@ module gmres_poly_apply
       type(tVec)                       :: recip_diag
       logical, intent(in)              :: neumann_inner
       logical, intent(out)             :: block_applied
-      type(tMat), optional             :: shift_mat, recip_mat
+      type(tMat), optional             :: shift_mat
 
       ! Local
       integer :: order, top_order
@@ -602,7 +603,7 @@ module gmres_poly_apply
       ! ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
       block_applied = .FALSE.
-      scaled = .NOT. PetscObjectIsNull(recip_diag) .OR. present(recip_mat)
+      scaled = .NOT. PetscObjectIsNull(recip_diag)
 
       ! Only the leading (highest order) zero coefficients can be skipped - once we've
       ! hit a nonzero coefficient every lower order still needs its product
@@ -641,10 +642,12 @@ module gmres_poly_apply
          if (present(shift_mat)) call mat_dense_pointwise_mult_add(other_mat, shift_mat, cur_mat)
 
          ! This is the arithmetic of the D^-1 A matshell, done blockwise
-         if (present(recip_mat)) then
-            call mat_dense_pointwise_mult(other_mat, recip_mat)
-         else if (scaled) then
-            call MatDiagonalScale(other_mat, recip_diag, PETSC_NULL_VEC, ierr)
+         if (scaled) then
+            if (present(shift_mat)) then
+               call mat_dense_shifted_recip_mult(other_mat, mat_ctx%mf_temp_vec(MF_VEC_DIAG), shift_mat)
+            else
+               call MatDiagonalScale(other_mat, recip_diag, PETSC_NULL_VEC, ierr)
+            end if
          end if
 
          ! The inner operator is I - D^-1 A rather than D^-1 A, so finish
@@ -1046,7 +1049,7 @@ module gmres_poly_apply
 ! -------------------------------------------------------------------------------------------------------------------------------
 
    subroutine petsc_newton_block(mat_ctx, x_mat, y_mat, recip_diag, block_applied, &
-                  shift_mat, recip_mat)
+                  shift_mat)
 
       ! Applies a gmres polynomial in the newton basis matrix-free as an inverse
       ! for a block of right hand sides, x_mat, ie the multiple rhs version of petsc_newton
@@ -1065,7 +1068,7 @@ module gmres_poly_apply
       ! and before the result is used for anything else - that is exactly the arithmetic
       ! of the inner D^-1 A matshell, done blockwise
 
-      ! Multi-shift: shift_mat and recip_mat are as in petsc_horner_block, every product
+      ! Multi-shift: shift_mat is as in petsc_horner_block, every product
       ! A v becomes A v + shift_mat .* v and the scaling is per column
 
       ! block_applied comes back false (with y_mat untouched) if the block of rhs we've
@@ -1080,7 +1083,7 @@ module gmres_poly_apply
       type(tMat)                          :: y_mat
       type(tVec)                          :: recip_diag
       logical, intent(out)                :: block_applied
-      type(tMat), optional                :: shift_mat, recip_mat
+      type(tMat), optional                :: shift_mat
 
       ! Local
       PetscReal, dimension(:), pointer :: real_roots, imag_roots
@@ -1092,7 +1095,7 @@ module gmres_poly_apply
       ! ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
       block_applied = .FALSE.
-      scaled = .NOT. PetscObjectIsNull(recip_diag) .OR. present(recip_mat)
+      scaled = .NOT. PetscObjectIsNull(recip_diag)
       real_roots => mat_ctx%real_roots
       imag_roots => mat_ctx%imag_roots
       nroots = size(real_roots)
@@ -1213,10 +1216,12 @@ module gmres_poly_apply
          type(tMat) :: prod_mat, in_mat
 
          if (present(shift_mat)) call mat_dense_pointwise_mult_add(prod_mat, shift_mat, in_mat)
-         if (present(recip_mat)) then
-            call mat_dense_pointwise_mult(prod_mat, recip_mat)
-         else if (scaled) then
-            call MatDiagonalScale(prod_mat, recip_diag, PETSC_NULL_VEC, ierr)
+         if (scaled) then
+            if (present(shift_mat)) then
+               call mat_dense_shifted_recip_mult(prod_mat, mat_ctx%mf_temp_vec(MF_VEC_DIAG), shift_mat)
+            else
+               call MatDiagonalScale(prod_mat, recip_diag, PETSC_NULL_VEC, ierr)
+            end if
          end if
 
       end subroutine shift_and_scale
@@ -1225,7 +1230,7 @@ module gmres_poly_apply
 
 ! -------------------------------------------------------------------------------------------------------------------------------
 
-   subroutine shell_poly_block_apply(shell_mat, x_mat, y_mat, block_applied, shift_mat, recip_mat)
+   subroutine shell_poly_block_apply(shell_mat, x_mat, y_mat, block_applied, shift_mat)
 
       ! Applies one of the matrix-free gmres polynomial inverses to a block of
       ! right hand sides, x_mat, ie the multiple rhs version of the matvecs
@@ -1248,9 +1253,8 @@ module gmres_poly_apply
 
       ! Multi-shift (see AIR_MultiShift.F90): with shift_mat present, column j is given
       ! the polynomial (with the same coefficients/roots) of A + diag(shift_mat(:,j))
-      ! rather than of A. If the polynomial is diagonally scaled, recip_mat must also be
-      ! present and hold the reciprocal of the diagonal of the shifted matrix for each
-      ! column, which then replaces D^-1
+      ! rather than of A. If the polynomial is diagonally scaled, D^-1 is replaced by the
+      ! per column reciprocal of the shifted diagonal, 1 / (diag(A) + shift_mat(:,j))
 
       ! ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -1259,11 +1263,11 @@ module gmres_poly_apply
       type(tMat)                :: x_mat
       type(tMat)                :: y_mat
       logical, intent(out)      :: block_applied
-      type(tMat), optional      :: shift_mat, recip_mat
+      type(tMat), optional      :: shift_mat
 
       ! Local
       PetscErrorCode :: ierr
-      integer :: n_temps, errorcode
+      integer :: n_temps
       logical :: scaled
       type(mat_ctxtype), pointer :: mat_ctx => null()
       ! The block of rhs and the D^-1 we hand to the kernels
@@ -1326,42 +1330,37 @@ module gmres_poly_apply
       ! Make the dense temporaries, plus somewhere to put D^-1 X if we need it
       call ensure_block_temp_mats(mat_ctx, x_mat, n_temps, ierr, need_rhs=scaled)
 
-      ! A scaled polynomial with a shift needs the per column diagonal of the shifted matrix
-      if (scaled .AND. present(shift_mat) .AND. .NOT. present(recip_mat)) then
-         print *, "A shifted block apply of a diagonally scaled polynomial needs recip_mat"
-         call MPI_Abort(MPI_COMM_WORLD, MPI_ERR_OTHER, errorcode)
-      end if
-
       ! Do the right diagonal scaling on the whole block, ie MF_MAT_RHS = D^-1 X
       if (scaled) then
          call MatCopy(x_mat, mat_ctx%mf_temp_mat(MF_MAT_RHS), SAME_NONZERO_PATTERN, ierr)
-         if (present(recip_mat)) then
-            call mat_dense_pointwise_mult(mat_ctx%mf_temp_mat(MF_MAT_RHS), recip_mat)
+         if (present(shift_mat)) then
+            call mat_dense_shifted_recip_mult(mat_ctx%mf_temp_mat(MF_MAT_RHS), &
+                     mat_ctx%mf_temp_vec(MF_VEC_DIAG), shift_mat)
          else
             call MatDiagonalScale(mat_ctx%mf_temp_mat(MF_MAT_RHS), kernel_recip, PETSC_NULL_VEC, ierr)
          end if
          kernel_x = mat_ctx%mf_temp_mat(MF_MAT_RHS)
       end if
 
-      ! The optional shift_mat/recip_mat are passed straight through - an absent
+      ! The optional shift_mat is passed straight through - an absent
       ! optional argument stays absent in the callee
       if (mat_ctx%neumann_inner) then
 
          ! Neumann polynomial - horner with an inner operator of I - D^-1 A
          call petsc_horner_block(mat_ctx, kernel_x, y_mat, kernel_recip, &
-                  .TRUE., block_applied, shift_mat, recip_mat)
+                  .TRUE., block_applied, shift_mat)
 
       else if (associated(mat_ctx%real_roots)) then
 
          ! Newton basis
          call petsc_newton_block(mat_ctx, kernel_x, y_mat, kernel_recip, block_applied, &
-                  shift_mat, recip_mat)
+                  shift_mat)
 
       else
 
          ! Power/arnoldi basis
          call petsc_horner_block(mat_ctx, kernel_x, y_mat, kernel_recip, &
-                  .FALSE., block_applied, shift_mat, recip_mat)
+                  .FALSE., block_applied, shift_mat)
 
       end if
 
@@ -1424,5 +1423,39 @@ module gmres_poly_apply
       call MatDenseRestoreArray(y_mat, y_array, ierr)
 
    end subroutine mat_dense_pointwise_mult_add
+
+! -------------------------------------------------------------------------------------------------------------------------------
+
+   subroutine mat_dense_shifted_recip_mult(y_mat, diag_vec, s_mat)
+
+      ! y_mat(i,j) = y_mat(i,j) / (diag_vec(i) + s_mat(i,j)) for dense blocks with the same
+      ! layout, ie the diagonal scaling by the reciprocal of the diagonal of A + diag(s_j)
+      ! for each column, computed as we go rather than stored
+      ! This goes through the host arrays, so on a device it syncs
+
+      ! ~~~~~~~~~~~~~~~~~~~~~~~~~~~
+      type(tMat) :: y_mat, s_mat
+      type(tVec) :: diag_vec
+
+      PetscErrorCode :: ierr
+      PetscInt :: local_rows, local_cols, j_loc
+      PetscScalar, pointer :: y_array(:,:), s_array(:,:)
+      PetscScalar, pointer :: d_array(:)
+      ! ~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+      call MatGetLocalSize(y_mat, local_rows, local_cols, ierr)
+      if (local_rows == 0) return
+
+      call MatDenseGetArray(y_mat, y_array, ierr)
+      call MatDenseGetArrayRead(s_mat, s_array, ierr)
+      call VecGetArrayRead(diag_vec, d_array, ierr)
+      do j_loc = 1, size(y_array, 2)
+         y_array(:, j_loc) = y_array(:, j_loc) / (d_array + s_array(:, j_loc))
+      end do
+      call VecRestoreArrayRead(diag_vec, d_array, ierr)
+      call MatDenseRestoreArrayRead(s_mat, s_array, ierr)
+      call MatDenseRestoreArray(y_mat, y_array, ierr)
+
+   end subroutine mat_dense_shifted_recip_mult
 
 end module gmres_poly_apply

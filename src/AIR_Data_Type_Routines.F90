@@ -397,10 +397,7 @@ module air_data_type_routines
 
       call MatDestroy(air_data%ms_dshift, ierr)
       call destroy_mat_array(air_data%ms_shift_f)
-      call destroy_mat_array(air_data%ms_recip_f)
       call destroy_mat_array(air_data%ms_shift_c)
-      call destroy_mat_array(air_data%ms_recip_c)
-      call destroy_mat_array(air_data%ms_rscale)
       call destroy_mat_array(air_data%ms_restrict_shell)
       air_data%multishift_active = .FALSE.
 

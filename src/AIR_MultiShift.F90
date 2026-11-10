@@ -24,11 +24,14 @@ module air_multishift
    !  - A_ff (and A_cc) of column j are the current matrices plus a per column diagonal
    !    shift, applied as A_ff x + S .* x
    !  - the F point columns of R are scaled per column by the clipped a_ff / (a_ff + d_f),
-   !    applied as R (C .* x), with the scaling relative to the current R
+   !    applied as R (C .* x), with the scaling relative to the current R. The restrictor
+   !    shells compute C from the shifts as they apply it, so it is never stored
    !  - the coarse grid shifts are the row sum lumping R^(j) (d .* P 1), one SpMM per level,
    !    but never less than the injected shifts (d on the C points), as in update_air_diag
    !  - the smoothers are the matrix-free polynomials of the shifted matrices with the
-   !    coefficients of the current hierarchy (shared between the columns)
+   !    coefficients of the current hierarchy (shared between the columns). A diagonally
+   !    scaled polynomial uses 1 / (diagonal + shift), computed from the shifts as it goes
+   ! The only per column data we keep is the shift of each diagonal block (n_f x k per level)
    ! The shifts are stored relative to the current state of the hierarchy, so if the
    ! hierarchy is updated afterwards setup_air_multishift has to be called again
    ! (PCAIR_Shell does this after every diagonal update)
@@ -151,6 +154,8 @@ module air_multishift
       ! where column j is diag(D_j) - diag(Pmat the hierarchy was built from)
       ! This is the batched analogue of update_air_diag, with SpMMs in place of SpMVs
       ! and nothing in the hierarchy itself is changed
+      ! dshift is referenced rather than copied, so its values mustn't change while the
+      ! multi-shift is set (call this again after changing them)
 
       ! ~~~~~~
       type(air_multigrid_data), intent(inout) :: air_data
@@ -159,9 +164,10 @@ module air_multishift
       integer :: our_level, no_levels, errorcode
       PetscErrorCode :: ierr
       PetscInt :: local_rows, local_cols, global_rows, global_cols
-      type(tMat) :: d_copy, d_cur, d_next, w_mat, af_mat, temp_mat, null_mat, inj_mat, c_mat
+      type(tMat) :: d_ref, d_cur, d_next, w_mat, af_mat, temp_mat, null_mat, inj_mat, c_mat, &
+            rscale_f, w_f
       type(tVec) :: f_vec, c_vec, ones_coarse, p_one, temp_vec
-      logical :: nonsym, scaled, c_update
+      logical :: nonsym, c_update
       ! ~~~~~~
 
       no_levels = air_data%no_levels
@@ -183,32 +189,31 @@ module air_multishift
          end if
       end do
 
-      ! Copy the shifts first, the dshift we're given may be our own copy
-      call MatDuplicate(dshift, MAT_COPY_VALUES, d_copy, ierr)
+      ! Take our reference before destroying the old data, as the dshift we're given
+      ! may be our own ms_dshift (and the dummy argument goes null with it)
+      d_ref = dshift
+      call PetscObjectReference(d_ref, ierr)
       call destroy_multishift_data(air_data)
-      air_data%ms_dshift = d_copy
+      air_data%ms_dshift = d_ref
 
       ! The baselines of the hierarchy, if a diagonal update hasn't captured them yet
       ! then the hierarchy is still the one built from the base pmat
       if (.NOT. air_data%diag_update_initialised) call setup_diag_update_data(air_data)
 
-      call MatGetSize(dshift, global_rows, global_cols, ierr)
-      call MatGetLocalSize(dshift, local_rows, local_cols, ierr)
+      call MatGetSize(d_ref, global_rows, global_cols, ierr)
+      call MatGetLocalSize(d_ref, local_rows, local_cols, ierr)
 
       ! The smoothing scratch, which the IS copies may need
-      call ensure_air_block_temps(air_data, dshift, ierr)
+      call ensure_air_block_temps(air_data, d_ref, ierr)
 
-      allocate(air_data%ms_shift_f(no_levels), air_data%ms_recip_f(no_levels), &
-               air_data%ms_shift_c(no_levels), air_data%ms_recip_c(no_levels), &
-               air_data%ms_rscale(no_levels))
+      allocate(air_data%ms_shift_f(no_levels), air_data%ms_shift_c(no_levels))
       ! The handles are default initialised to null by the allocate - we can't assign
       ! PETSC_NULL_MAT, the fortran stubs pass that through as a null pointer
 
       nonsym = .NOT. air_data%options%symmetric
-      scaled = air_data%options%diag_scale_polys
 
-      ! The shifts on the top grid
-      call MatDuplicate(dshift, MAT_COPY_VALUES, d_cur, ierr)
+      ! The shifts on the top grid are just the user's, which we only read
+      d_cur = d_ref
 
       do our_level = 1, no_levels - 1
 
@@ -218,42 +223,31 @@ module air_multishift
          ! The shifted diagonal of A_ff for each column, af = base + d_f
          ! ~~~~~~~~~~~~
          af_mat = null_mat
-         call create_air_block_temp(air_data%A_ff(our_level), .FALSE., dshift, &
+         call create_air_block_temp(air_data%A_ff(our_level), .FALSE., d_ref, &
                   local_cols, global_cols, af_mat, ierr)
          call MatISCopyLocalWrapper(air_data, our_level, .TRUE., d_cur, SCATTER_REVERSE, af_mat)
          call dense_add_vec_cols(af_mat, air_data%diag_update_base_aff(our_level), PFLARE_ONE)
 
-         ! The reciprocal used by the diagonally scaled polynomials
-         if (scaled) then
-            call MatDuplicate(af_mat, MAT_COPY_VALUES, air_data%ms_recip_f(our_level), ierr)
-            call dense_elementwise(air_data%ms_recip_f(our_level), 1)
-         end if
-
          ! ~~~~~~~~~~~~
-         ! The per column scaling of the F point columns of R
+         ! The per column scaling of the F point columns of R, only needed here for the
+         ! coarse grid shifts (the restrictor shells compute it from the shifts)
          ! ~~~~~~~~~~~~
          ! The current R has been scaled by c_cur = min(1, base / current), and column j
          ! wants c_j = min(1, base / af_j), so we scale by c_j / c_cur
+         rscale_f = null_mat
          if (nonsym) then
-            ! temp = min(1, base / af)
-            call MatDuplicate(af_mat, MAT_COPY_VALUES, temp_mat, ierr)
-            call dense_elementwise(temp_mat, 1)
-            call MatDiagonalScale(temp_mat, air_data%diag_update_base_aff(our_level), PETSC_NULL_VEC, ierr)
-            call dense_elementwise(temp_mat, 2)
+            ! rscale_f = min(1, base / af)
+            call MatDuplicate(af_mat, MAT_COPY_VALUES, rscale_f, ierr)
+            call dense_elementwise(rscale_f, 1)
+            call MatDiagonalScale(rscale_f, air_data%diag_update_base_aff(our_level), PETSC_NULL_VEC, ierr)
+            call dense_elementwise(rscale_f, 2)
             ! f_vec = 1 / min(1, base / current)
             call MatGetDiagonal(air_data%A_ff(our_level), f_vec, ierr)
             call VecPointwiseDivide(f_vec, air_data%diag_update_base_aff(our_level), f_vec, ierr)
             call clip_at_one(f_vec, air_data%temp_vecs_fine(3)%array(our_level), &
                      air_data%temp_vecs_fine(4)%array(our_level))
             call VecReciprocal(f_vec, ierr)
-            call MatDiagonalScale(temp_mat, f_vec, PETSC_NULL_VEC, ierr)
-            ! Put it in the F rows of a full level block of ones
-            call create_air_block_temp(air_data%prolongators(our_level), .FALSE., dshift, &
-                     local_cols, global_cols, air_data%ms_rscale(our_level), ierr)
-            call dense_elementwise(air_data%ms_rscale(our_level), 3)
-            call MatISCopyLocalWrapper(air_data, our_level, .TRUE., air_data%ms_rscale(our_level), &
-                     SCATTER_FORWARD, temp_mat, air_data%block_temp_full(1)%array(our_level))
-            call MatDestroy(temp_mat, ierr)
+            call MatDiagonalScale(rscale_f, f_vec, PETSC_NULL_VEC, ierr)
          end if
 
          ! ~~~~~~~~~~~~
@@ -278,14 +272,10 @@ module air_multishift
             end if
             c_vec = air_data%temp_vecs_coarse(1)%array(our_level)
             af_mat = null_mat
-            call create_air_block_temp(air_data%A_fc(our_level), .TRUE., dshift, &
+            call create_air_block_temp(air_data%A_fc(our_level), .TRUE., d_ref, &
                      local_cols, global_cols, af_mat, ierr)
             call MatISCopyLocalWrapper(air_data, our_level, .FALSE., d_cur, SCATTER_REVERSE, af_mat)
             call dense_add_vec_cols(af_mat, air_data%diag_update_base_acc(our_level), PFLARE_ONE)
-            if (scaled) then
-               call MatDuplicate(af_mat, MAT_COPY_VALUES, air_data%ms_recip_c(our_level), ierr)
-               call dense_elementwise(air_data%ms_recip_c(our_level), 1)
-            end if
             call MatGetDiagonal(air_data%A_cc(our_level), c_vec, ierr)
             call dense_add_vec_cols(af_mat, c_vec, PFLARE_MINUS_ONE)
             air_data%ms_shift_c(our_level) = af_mat
@@ -305,13 +295,13 @@ module air_multishift
          ! The injected shifts, d on the C points, in the layout of the next level
          ! P has the identity on the C points, so these are the C rows of w = d .* P 1
          inj_mat = null_mat
-         call create_air_block_temp(air_data%prolongators(our_level), .TRUE., dshift, &
+         call create_air_block_temp(air_data%prolongators(our_level), .TRUE., d_ref, &
                   local_cols, global_cols, inj_mat, ierr)
          if (air_data%repartitioned(our_level)) then
             ! The C points aren't in the layout of the next level, but R (and P^T) has the 
             ! identity on the C points so we can apply it to the C rows to get them there
             c_mat = null_mat
-            call create_air_block_temp(air_data%A_fc(our_level), .TRUE., dshift, &
+            call create_air_block_temp(air_data%A_fc(our_level), .TRUE., d_ref, &
                      local_cols, global_cols, c_mat, ierr)
             call MatISCopyLocalWrapper(air_data, our_level, .FALSE., w_mat, SCATTER_REVERSE, c_mat)
             call MatDuplicate(w_mat, MAT_DO_NOT_COPY_VALUES, temp_mat, ierr)
@@ -330,10 +320,19 @@ module air_multishift
          end if
 
          d_next = null_mat
-         call create_air_block_temp(air_data%prolongators(our_level), .TRUE., dshift, &
+         call create_air_block_temp(air_data%prolongators(our_level), .TRUE., d_ref, &
                   local_cols, global_cols, d_next, ierr)
          if (nonsym) then
-            call mat_dense_pointwise_mult(w_mat, air_data%ms_rscale(our_level))
+            ! Scale the F rows of w per column, ie R^(j) w = R (C .* w)
+            w_f = null_mat
+            call create_air_block_temp(air_data%A_ff(our_level), .FALSE., d_ref, &
+                     local_cols, global_cols, w_f, ierr)
+            call MatISCopyLocalWrapper(air_data, our_level, .TRUE., w_mat, SCATTER_REVERSE, w_f)
+            call mat_dense_pointwise_mult(w_f, rscale_f)
+            call MatISCopyLocalWrapper(air_data, our_level, .TRUE., w_mat, SCATTER_FORWARD, w_f, &
+                     air_data%block_temp_full(1)%array(our_level))
+            call MatDestroy(w_f, ierr)
+            call MatDestroy(rscale_f, ierr)
             call mat_product_block(air_data%restrictors(our_level), w_mat, d_next, .FALSE., ierr)
          else
             call mat_product_block(air_data%prolongators(our_level), w_mat, d_next, .TRUE., ierr)
@@ -344,18 +343,15 @@ module air_multishift
          call dense_max(d_next, inj_mat)
          call MatDestroy(inj_mat, ierr)
          call MatDestroy(w_mat, ierr)
-         call MatDestroy(d_cur, ierr)
+         ! The top grid shifts are the user's
+         if (our_level > 1) call MatDestroy(d_cur, ierr)
          d_cur = d_next
       end do
 
       ! ~~~~~~~~~~~~
-      ! The coarsest grid
+      ! The coarsest grid, the shift relative to the current coarse matrix
       ! ~~~~~~~~~~~~
       call dense_add_vec_cols(d_cur, air_data%diag_update_base_aff(no_levels), PFLARE_ONE)
-      if (air_data%options%coarsest_diag_scale_polys) then
-         call MatDuplicate(d_cur, MAT_COPY_VALUES, air_data%ms_recip_f(no_levels), ierr)
-         call dense_elementwise(air_data%ms_recip_f(no_levels), 1)
-      end if
       call MatCreateVecs(air_data%coarse_matrix(no_levels), PETSC_NULL_VEC, temp_vec, ierr)
       call MatGetDiagonal(air_data%coarse_matrix(no_levels), temp_vec, ierr)
       call dense_add_vec_cols(d_cur, temp_vec, PFLARE_MINUS_ONE)
@@ -363,7 +359,6 @@ module air_multishift
       air_data%ms_shift_f(no_levels) = d_cur
 
       air_data%multishift_active = .TRUE.
-
 
    end subroutine setup_air_multishift
 
