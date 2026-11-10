@@ -3,10 +3,11 @@ module air_multishift
    use petscksp
    use air_data_type, only: air_multigrid_data
    use air_data_type_routines, only: destroy_multishift_data
-   use air_diagonal_update, only: setup_diag_update_data, clip_at_one
+   use air_diagonal_update, only: setup_diag_update_data
    use fc_smooth_block, only: create_air_block_temp, ensure_air_block_temps, MatISCopyLocalWrapper, &
          mat_product_block
-   use gmres_poly_apply, only: mat_dense_pointwise_mult
+   use c_petsc_interfaces, only: create_multishift_restrictor_c
+   use iso_c_binding, only: c_int
    use pflare_parameters, only: PFLARE_ONE, PFLARE_MINUS_ONE
 
 #include "petsc/finclude/petscksp.h"
@@ -37,114 +38,12 @@ module air_multishift
    ! (PCAIR_Shell does this after every diagonal update)
    ! The cycle itself is the PCMG kaskade cycle PCAIR always uses: the smoothers and coarse
    ! grid solver are our own pcshells, which pick up the shifts from the air data, and the
-   ! per column R scaling is done by matshell restrictors swapped into the PCMG (see
-   ! install_multishift_pcmg in PCAIR_Shell.F90), so no change to PETSc is needed
+   ! per column R scaling is done by matshell restrictors (built here, and used here for
+   ! the coarse grid shifts) swapped into the PCMG (see install_multishift_pcmg in
+   ! PCAIR_Shell.F90), so no change to PETSc is needed
    ! -------------------------------------------------------------------------------------------------------------------------------
 
    contains
-
-! -------------------------------------------------------------------------------------------------------------------------------
-
-   subroutine dense_add_vec_cols(y_mat, vec, alpha)
-
-      ! y_mat(:,j) = y_mat(:,j) + alpha * vec for every column j
-
-      ! ~~~~~~
-      type(tMat), intent(inout) :: y_mat
-      type(tVec), intent(in)    :: vec
-      PetscScalar, intent(in)   :: alpha
-
-      PetscErrorCode :: ierr
-      PetscInt :: local_rows, local_cols, j_loc
-      PetscScalar, pointer :: y_array(:,:)
-      PetscScalar, pointer :: v_array(:)
-      ! ~~~~~~
-
-      call MatGetLocalSize(y_mat, local_rows, local_cols, ierr)
-      if (local_rows == 0) return
-      call MatDenseGetArray(y_mat, y_array, ierr)
-      call VecGetArrayRead(vec, v_array, ierr)
-      do j_loc = 1, size(y_array, 2)
-         y_array(:, j_loc) = y_array(:, j_loc) + alpha * v_array
-      end do
-      call VecRestoreArrayRead(vec, v_array, ierr)
-      call MatDenseRestoreArray(y_mat, y_array, ierr)
-
-   end subroutine dense_add_vec_cols
-
-! -------------------------------------------------------------------------------------------------------------------------------
-
-   subroutine dense_elementwise(y_mat, op)
-
-      ! Elementwise operations on a dense block
-      ! op = 1: y = 1 / y
-      ! op = 2: y = min(1, y)
-      ! op = 3: y = 1
-
-      ! ~~~~~~
-      type(tMat), intent(inout) :: y_mat
-      integer, intent(in)       :: op
-
-      PetscErrorCode :: ierr
-      PetscInt :: local_rows, local_cols
-      PetscScalar, pointer :: y_array(:,:)
-      ! ~~~~~~
-
-      call MatGetLocalSize(y_mat, local_rows, local_cols, ierr)
-      if (local_rows == 0) return
-      call MatDenseGetArray(y_mat, y_array, ierr)
-      if (op == 1) then
-         y_array = PFLARE_ONE / y_array
-      else if (op == 2) then
-         y_array = min(PFLARE_ONE, y_array)
-      else
-         y_array = PFLARE_ONE
-      end if
-      call MatDenseRestoreArray(y_mat, y_array, ierr)
-
-   end subroutine dense_elementwise
-
-! -------------------------------------------------------------------------------------------------------------------------------
-
-   subroutine dense_max(y_mat, x_mat)
-
-      ! y_mat = max(y_mat, x_mat) elementwise, for dense blocks with the same layout
-
-      ! ~~~~~~
-      type(tMat), intent(inout) :: y_mat, x_mat
-
-      PetscErrorCode :: ierr
-      PetscInt :: local_rows, local_cols
-      PetscScalar, pointer :: y_array(:,:), x_array(:,:)
-      ! ~~~~~~
-
-      call MatGetLocalSize(y_mat, local_rows, local_cols, ierr)
-      if (local_rows == 0) return
-      call MatDenseGetArray(y_mat, y_array, ierr)
-      call MatDenseGetArrayRead(x_mat, x_array, ierr)
-      y_array = max(y_array, x_array)
-      call MatDenseRestoreArrayRead(x_mat, x_array, ierr)
-      call MatDenseRestoreArray(y_mat, y_array, ierr)
-
-   end subroutine dense_max
-
-! -------------------------------------------------------------------------------------------------------------------------------
-
-   logical function is_shell_inverse(inv_mat)
-
-      ! Is this approximate inverse a matshell, which a multi-shift needs
-
-      ! ~~~~~~
-      type(tMat), intent(in) :: inv_mat
-
-      MatType :: inv_type
-      PetscErrorCode :: ierr
-      ! ~~~~~~
-
-      call MatGetType(inv_mat, inv_type, ierr)
-      is_shell_inverse = inv_type == MATSHELL
-
-   end function is_shell_inverse
 
 ! -------------------------------------------------------------------------------------------------------------------------------
 
@@ -162,11 +61,12 @@ module air_multishift
       type(tMat), intent(in)                  :: dshift
 
       integer :: our_level, no_levels, errorcode
+      integer(c_int) :: error_int
       PetscErrorCode :: ierr
-      PetscInt :: local_rows, local_cols, global_rows, global_cols
-      type(tMat) :: d_ref, d_cur, d_next, w_mat, af_mat, temp_mat, null_mat, inj_mat, c_mat, &
-            rscale_f, w_f
-      type(tVec) :: f_vec, c_vec, ones_coarse, p_one, temp_vec
+      PetscInt :: local_rows, local_cols, global_rows, global_cols, j_loc
+      type(tMat) :: d_ref, d_cur, d_next, w_mat, s_mat, temp_mat, null_mat, inj_mat, c_mat, shell
+      type(tVec) :: delta_vec, diag_vec, ones_coarse, p_one, temp_vec, col_y, col_x
+      PetscBool :: is_shell
       logical :: nonsym, c_update
       ! ~~~~~~
 
@@ -182,7 +82,8 @@ module air_multishift
       end if
       ! The polynomials of the shifted matrices can only be applied matrix-free
       do our_level = 1, no_levels
-         if (.NOT. is_shell_inverse(air_data%inv_A_ff(our_level))) then
+         call PetscObjectTypeCompare(air_data%inv_A_ff(our_level), MATSHELL, is_shell, ierr)
+         if (.NOT. is_shell) then
             print *, "A multi-shift needs matrix-free polynomial smoothers and coarse grid solver, ", &
                      "set -pc_air_matrix_free_polys and -pc_air_coarsest_matrix_free_polys"
             call MPI_Abort(MPI_COMM_WORLD, MPI_ERR_OTHER, errorcode)
@@ -207,55 +108,46 @@ module air_multishift
       call ensure_air_block_temps(air_data, d_ref, ierr)
 
       allocate(air_data%ms_shift_f(no_levels), air_data%ms_shift_c(no_levels))
+      nonsym = .NOT. air_data%options%symmetric
+      if (nonsym) allocate(air_data%ms_restrict_shell(no_levels))
       ! The handles are default initialised to null by the allocate - we can't assign
       ! PETSC_NULL_MAT, the fortran stubs pass that through as a null pointer
-
-      nonsym = .NOT. air_data%options%symmetric
 
       ! The shifts on the top grid are just the user's, which we only read
       d_cur = d_ref
 
       do our_level = 1, no_levels - 1
 
-         f_vec = air_data%temp_vecs_fine(1)%array(our_level)
-
          ! ~~~~~~~~~~~~
-         ! The shifted diagonal of A_ff for each column, af = base + d_f
+         ! The shift relative to the current A_ff, d_f + base - current
          ! ~~~~~~~~~~~~
-         af_mat = null_mat
+         call MatCreateVecs(air_data%A_ff(our_level), PETSC_NULL_VEC, diag_vec, ierr)
+         call MatGetDiagonal(air_data%A_ff(our_level), diag_vec, ierr)
+         delta_vec = air_data%temp_vecs_fine(1)%array(our_level)
+         call VecWAXPY(delta_vec, PFLARE_MINUS_ONE, diag_vec, air_data%diag_update_base_aff(our_level), ierr)
+         s_mat = null_mat
          call create_air_block_temp(air_data%A_ff(our_level), .FALSE., d_ref, &
-                  local_cols, global_cols, af_mat, ierr)
-         call MatISCopyLocalWrapper(air_data, our_level, .TRUE., d_cur, SCATTER_REVERSE, af_mat)
-         call dense_add_vec_cols(af_mat, air_data%diag_update_base_aff(our_level), PFLARE_ONE)
+                  local_cols, global_cols, s_mat, ierr)
+         call MatISCopyLocalWrapper(air_data, our_level, .TRUE., d_cur, SCATTER_REVERSE, s_mat)
+         call add_vec_to_cols(s_mat, delta_vec)
+         air_data%ms_shift_f(our_level) = s_mat
 
          ! ~~~~~~~~~~~~
-         ! The per column scaling of the F point columns of R, only needed here for the
-         ! coarse grid shifts (the restrictor shells compute it from the shifts)
+         ! The restrictor that scales the F point columns of R per column, R (C .* x)
+         ! It computes C from the shifts and the base and current diagonals of A_ff
          ! ~~~~~~~~~~~~
-         ! The current R has been scaled by c_cur = min(1, base / current), and column j
-         ! wants c_j = min(1, base / af_j), so we scale by c_j / c_cur
-         rscale_f = null_mat
          if (nonsym) then
-            ! rscale_f = min(1, base / af)
-            call MatDuplicate(af_mat, MAT_COPY_VALUES, rscale_f, ierr)
-            call dense_elementwise(rscale_f, 1)
-            call MatDiagonalScale(rscale_f, air_data%diag_update_base_aff(our_level), PETSC_NULL_VEC, ierr)
-            call dense_elementwise(rscale_f, 2)
-            ! f_vec = 1 / min(1, base / current)
-            call MatGetDiagonal(air_data%A_ff(our_level), f_vec, ierr)
-            call VecPointwiseDivide(f_vec, air_data%diag_update_base_aff(our_level), f_vec, ierr)
-            call clip_at_one(f_vec, air_data%temp_vecs_fine(3)%array(our_level), &
-                     air_data%temp_vecs_fine(4)%array(our_level))
-            call VecReciprocal(f_vec, ierr)
-            call MatDiagonalScale(rscale_f, f_vec, PETSC_NULL_VEC, ierr)
+            call create_multishift_restrictor_c(air_data%restrictors(our_level)%v, s_mat%v, &
+                     air_data%diag_update_base_aff(our_level)%v, diag_vec%v, &
+                     air_data%is_fine_index(our_level)%v, shell%v, error_int)
+            if (error_int /= 0) then
+               print *, "Failed to create the multi-shift restrictor"
+               call MPI_Abort(MPI_COMM_WORLD, MPI_ERR_OTHER, errorcode)
+            end if
+            air_data%ms_restrict_shell(our_level) = shell
          end if
-
-         ! ~~~~~~~~~~~~
-         ! The shift relative to the current A_ff, af - current
-         ! ~~~~~~~~~~~~
-         call MatGetDiagonal(air_data%A_ff(our_level), f_vec, ierr)
-         call dense_add_vec_cols(af_mat, f_vec, PFLARE_MINUS_ONE)
-         air_data%ms_shift_f(our_level) = af_mat
+         ! The shell keeps its own reference
+         call VecDestroy(diag_vec, ierr)
 
          ! ~~~~~~~~~~~~
          ! The same for A_cc if we're C smoothing
@@ -266,19 +158,20 @@ module air_multishift
             c_update = .NOT. PetscObjectIsNull(temp_vec)
          end if
          if (c_update) then
-            if (.NOT. is_shell_inverse(air_data%inv_A_cc(our_level))) then
+            call PetscObjectTypeCompare(air_data%inv_A_cc(our_level), MATSHELL, is_shell, ierr)
+            if (.NOT. is_shell) then
                print *, "A multi-shift needs matrix-free polynomial C point smoothers"
                call MPI_Abort(MPI_COMM_WORLD, MPI_ERR_OTHER, errorcode)
             end if
-            c_vec = air_data%temp_vecs_coarse(1)%array(our_level)
-            af_mat = null_mat
+            delta_vec = air_data%temp_vecs_coarse(1)%array(our_level)
+            call MatGetDiagonal(air_data%A_cc(our_level), delta_vec, ierr)
+            call VecAYPX(delta_vec, PFLARE_MINUS_ONE, air_data%diag_update_base_acc(our_level), ierr)
+            s_mat = null_mat
             call create_air_block_temp(air_data%A_fc(our_level), .TRUE., d_ref, &
-                     local_cols, global_cols, af_mat, ierr)
-            call MatISCopyLocalWrapper(air_data, our_level, .FALSE., d_cur, SCATTER_REVERSE, af_mat)
-            call dense_add_vec_cols(af_mat, air_data%diag_update_base_acc(our_level), PFLARE_ONE)
-            call MatGetDiagonal(air_data%A_cc(our_level), c_vec, ierr)
-            call dense_add_vec_cols(af_mat, c_vec, PFLARE_MINUS_ONE)
-            air_data%ms_shift_c(our_level) = af_mat
+                     local_cols, global_cols, s_mat, ierr)
+            call MatISCopyLocalWrapper(air_data, our_level, .FALSE., d_cur, SCATTER_REVERSE, s_mat)
+            call add_vec_to_cols(s_mat, delta_vec)
+            air_data%ms_shift_c(our_level) = s_mat
          end if
 
          ! ~~~~~~~~~~~~
@@ -323,24 +216,21 @@ module air_multishift
          call create_air_block_temp(air_data%prolongators(our_level), .TRUE., d_ref, &
                   local_cols, global_cols, d_next, ierr)
          if (nonsym) then
-            ! Scale the F rows of w per column, ie R^(j) w = R (C .* w)
-            w_f = null_mat
-            call create_air_block_temp(air_data%A_ff(our_level), .FALSE., d_ref, &
-                     local_cols, global_cols, w_f, ierr)
-            call MatISCopyLocalWrapper(air_data, our_level, .TRUE., w_mat, SCATTER_REVERSE, w_f)
-            call mat_dense_pointwise_mult(w_f, rscale_f)
-            call MatISCopyLocalWrapper(air_data, our_level, .TRUE., w_mat, SCATTER_FORWARD, w_f, &
-                     air_data%block_temp_full(1)%array(our_level))
-            call MatDestroy(w_f, ierr)
-            call MatDestroy(rscale_f, ierr)
-            call mat_product_block(air_data%restrictors(our_level), w_mat, d_next, .FALSE., ierr)
+            ! The shell gives R^(j) w column by column
+            call mat_product_block(air_data%ms_restrict_shell(our_level), w_mat, d_next, .FALSE., ierr)
          else
             call mat_product_block(air_data%prolongators(our_level), w_mat, d_next, .TRUE., ierr)
          end if
          ! As in update_air_diag, the coarse shifts are never less than the injected ones,
          ! as with the off-diagonals frozen the lumping can take the coarse diagonal through
          ! zero on a decrease
-         call dense_max(d_next, inj_mat)
+         do j_loc = 0, global_cols - 1
+            call MatDenseGetColumnVecWrite(d_next, j_loc, col_y, ierr)
+            call MatDenseGetColumnVecRead(inj_mat, j_loc, col_x, ierr)
+            call VecPointwiseMax(col_y, col_y, col_x, ierr)
+            call MatDenseRestoreColumnVecRead(inj_mat, j_loc, col_x, ierr)
+            call MatDenseRestoreColumnVecWrite(d_next, j_loc, col_y, ierr)
+         end do
          call MatDestroy(inj_mat, ierr)
          call MatDestroy(w_mat, ierr)
          ! The top grid shifts are the user's
@@ -351,14 +241,31 @@ module air_multishift
       ! ~~~~~~~~~~~~
       ! The coarsest grid, the shift relative to the current coarse matrix
       ! ~~~~~~~~~~~~
-      call dense_add_vec_cols(d_cur, air_data%diag_update_base_aff(no_levels), PFLARE_ONE)
-      call MatCreateVecs(air_data%coarse_matrix(no_levels), PETSC_NULL_VEC, temp_vec, ierr)
-      call MatGetDiagonal(air_data%coarse_matrix(no_levels), temp_vec, ierr)
-      call dense_add_vec_cols(d_cur, temp_vec, PFLARE_MINUS_ONE)
-      call VecDestroy(temp_vec, ierr)
+      call MatCreateVecs(air_data%coarse_matrix(no_levels), PETSC_NULL_VEC, delta_vec, ierr)
+      call MatGetDiagonal(air_data%coarse_matrix(no_levels), delta_vec, ierr)
+      call VecAYPX(delta_vec, PFLARE_MINUS_ONE, air_data%diag_update_base_aff(no_levels), ierr)
+      call add_vec_to_cols(d_cur, delta_vec)
+      call VecDestroy(delta_vec, ierr)
       air_data%ms_shift_f(no_levels) = d_cur
 
       air_data%multishift_active = .TRUE.
+
+   contains
+
+      subroutine add_vec_to_cols(y_mat, vec)
+
+         ! y_mat(:,j) = y_mat(:,j) + vec for every column j
+
+         type(tMat) :: y_mat
+         type(tVec) :: vec
+
+         do j_loc = 0, global_cols - 1
+            call MatDenseGetColumnVecWrite(y_mat, j_loc, col_y, ierr)
+            call VecAXPY(col_y, PFLARE_ONE, vec, ierr)
+            call MatDenseRestoreColumnVecWrite(y_mat, j_loc, col_y, ierr)
+         end do
+
+      end subroutine add_vec_to_cols
 
    end subroutine setup_air_multishift
 

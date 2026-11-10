@@ -1368,35 +1368,6 @@ module gmres_poly_apply
 
 ! -------------------------------------------------------------------------------------------------------------------------------
 
-   subroutine mat_dense_pointwise_mult(y_mat, d_mat)
-
-      ! The Hadamard product of two dense blocks with the same layout, y_mat = y_mat .* d_mat
-      ! PETSc has no dense-dense pointwise product, so this works on the local arrays
-      ! This goes through the host arrays, so on a device it syncs - a kokkos kernel is
-      ! needed for a production version
-
-      ! ~~~~~~~~~~~~~~~~~~~~~~~~~~~
-      type(tMat) :: y_mat, d_mat
-
-      PetscErrorCode :: ierr
-      PetscInt :: local_rows, local_cols
-      PetscScalar, pointer :: y_array(:,:), d_array(:,:)
-      ! ~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-      ! With no local rows petsc hands back an unassociated pointer
-      call MatGetLocalSize(y_mat, local_rows, local_cols, ierr)
-      if (local_rows == 0) return
-
-      call MatDenseGetArray(y_mat, y_array, ierr)
-      call MatDenseGetArrayRead(d_mat, d_array, ierr)
-      y_array = y_array * d_array
-      call MatDenseRestoreArrayRead(d_mat, d_array, ierr)
-      call MatDenseRestoreArray(y_mat, y_array, ierr)
-
-   end subroutine mat_dense_pointwise_mult
-
-! -------------------------------------------------------------------------------------------------------------------------------
-
    subroutine mat_dense_pointwise_mult_add(y_mat, d_mat, x_mat)
 
       ! y_mat = y_mat + d_mat .* x_mat for dense blocks with the same layout

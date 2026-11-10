@@ -1,15 +1,13 @@
 module pcair_shell
 
    use petscksp
-   use c_petsc_interfaces, only: c_PCGetStructureFlag, PCGetSetupCalled_c, PCMarkNotSetUp_c, &
-         create_multishift_restrictor_c
+   use c_petsc_interfaces, only: c_PCGetStructureFlag, PCGetSetupCalled_c, PCMarkNotSetUp_c
    use pcair_data_type, only: pc_air_multigrid_data, air_options
    use air_mg_setup, only: setup_air_pcmg
    use air_data_type_routines, only: reset_air_data, destroy_air_data, resize_air_data, &
          destroy_multishift_data
    use air_diagonal_update, only: update_air_diag
    use air_multishift, only: setup_air_multishift
-   use iso_c_binding, only: c_int
    use air_mg_stats, only: print_stats
 
 #include "petsc/finclude/petscksp.h"
@@ -218,40 +216,25 @@ module pcair_shell
 
    subroutine install_multishift_pcmg(pc_air_data)
 
-      ! Swaps the restrictors of the PCMG for matshells that do R (C_l .* B) on a dense block
+      ! Swaps the restrictors of the PCMG for the matshells that do R (C_l .* B) on a dense
+      ! block, built by setup_air_multishift
       ! The smoothers and coarse grid solver are our own pcshells, which pick up the shifts
       ! from the air data. With a symmetric hierarchy R = P^T is never scaled
 
       ! ~~~~~~
       type(pc_air_multigrid_data), intent(inout)    :: pc_air_data
 
-      integer :: our_level, no_levels, errorcode
-      integer(c_int) :: error_int
+      integer :: our_level, no_levels
       PetscInt :: petsc_level
       PetscErrorCode :: ierr
-      type(tMat) :: shell
-      type(tVec) :: diag_vec
       ! ~~~~~~
 
-      if (pc_air_data%air_data%options%symmetric) return
+      if (.NOT. allocated(pc_air_data%air_data%ms_restrict_shell)) return
       no_levels = pc_air_data%air_data%no_levels
-      allocate(pc_air_data%air_data%ms_restrict_shell(no_levels))
       do our_level = 1, no_levels - 1
-         ! The current diagonal of A_ff, the shell keeps its own reference
-         call MatCreateVecs(pc_air_data%air_data%A_ff(our_level), PETSC_NULL_VEC, diag_vec, ierr)
-         call MatGetDiagonal(pc_air_data%air_data%A_ff(our_level), diag_vec, ierr)
-         call create_multishift_restrictor_c(pc_air_data%air_data%restrictors(our_level)%v, &
-                  pc_air_data%air_data%ms_shift_f(our_level)%v, &
-                  pc_air_data%air_data%diag_update_base_aff(our_level)%v, diag_vec%v, &
-                  pc_air_data%air_data%is_fine_index(our_level)%v, shell%v, error_int)
-         call VecDestroy(diag_vec, ierr)
-         if (error_int /= 0) then
-            print *, "Failed to create the multi-shift restrictor"
-            call MPI_Abort(MPI_COMM_WORLD, MPI_ERR_OTHER, errorcode)
-         end if
-         pc_air_data%air_data%ms_restrict_shell(our_level) = shell
          petsc_level = no_levels - our_level
-         call PCMGSetRestriction(pc_air_data%pcmg, petsc_level, shell, ierr)
+         call PCMGSetRestriction(pc_air_data%pcmg, petsc_level, &
+                  pc_air_data%air_data%ms_restrict_shell(our_level), ierr)
       end do
 
    end subroutine install_multishift_pcmg
