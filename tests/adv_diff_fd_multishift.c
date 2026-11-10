@@ -92,91 +92,89 @@ static PetscErrorCode ComputeDiag(Vec d, PetscReal c)
 }
 
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~
-// Column-wise dense helpers, host loops
+// Column-wise dense helpers, with Vec operations on the columns so they run wherever
+// the blocks live (on the device with kokkos/cuda/hip vecs)
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+// Work vector for DenseHadamardAdd, built on first use and destroyed at the end of main
+static Vec hadamard_work = NULL;
 
 // Y = Y + D .* X
 static PetscErrorCode DenseHadamardAdd(Mat Y, Mat D, Mat X)
 {
-  PetscScalar       *y;
-  const PetscScalar *d, *x;
-  PetscInt           m, k, ldy, ldd, ldx, i, j;
+  Vec      y, d, x;
+  PetscInt k, j;
 
   PetscFunctionBeginUser;
-  PetscCall(MatGetLocalSize(Y, &m, NULL));
   PetscCall(MatGetSize(Y, NULL, &k));
-  PetscCall(MatDenseGetLDA(Y, &ldy));
-  PetscCall(MatDenseGetLDA(D, &ldd));
-  PetscCall(MatDenseGetLDA(X, &ldx));
-  PetscCall(MatDenseGetArray(Y, &y));
-  PetscCall(MatDenseGetArrayRead(D, &d));
-  PetscCall(MatDenseGetArrayRead(X, &x));
-  for (j = 0; j < k; j++)
-    for (i = 0; i < m; i++) y[i + j * ldy] += d[i + j * ldd] * x[i + j * ldx];
-  PetscCall(MatDenseRestoreArrayRead(X, &x));
-  PetscCall(MatDenseRestoreArrayRead(D, &d));
-  PetscCall(MatDenseRestoreArray(Y, &y));
+  for (j = 0; j < k; j++) {
+    PetscCall(MatDenseGetColumnVecRead(D, j, &d));
+    PetscCall(MatDenseGetColumnVecRead(X, j, &x));
+    if (!hadamard_work) PetscCall(VecDuplicate(x, &hadamard_work));
+    PetscCall(VecPointwiseMult(hadamard_work, d, x));
+    PetscCall(MatDenseRestoreColumnVecRead(X, j, &x));
+    PetscCall(MatDenseRestoreColumnVecRead(D, j, &d));
+    PetscCall(MatDenseGetColumnVec(Y, j, &y));
+    PetscCall(VecAXPY(y, 1.0, hadamard_work));
+    PetscCall(MatDenseRestoreColumnVec(Y, j, &y));
+  }
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
 // out_j = X(:,j) . Y(:,j)
 static PetscErrorCode ColumnDots(Mat X, Mat Y, PetscScalar *out)
 {
-  const PetscScalar *x, *y;
-  PetscInt           m, k, ldx, ldy, i, j;
+  Vec      x, y;
+  PetscInt k, j;
 
   PetscFunctionBeginUser;
-  PetscCall(MatGetLocalSize(X, &m, NULL));
   PetscCall(MatGetSize(X, NULL, &k));
-  PetscCall(MatDenseGetLDA(X, &ldx));
-  PetscCall(MatDenseGetLDA(Y, &ldy));
-  PetscCall(MatDenseGetArrayRead(X, &x));
-  PetscCall(MatDenseGetArrayRead(Y, &y));
   for (j = 0; j < k; j++) {
-    out[j] = 0.0;
-    for (i = 0; i < m; i++) out[j] += x[i + j * ldx] * y[i + j * ldy];
+    PetscCall(MatDenseGetColumnVecRead(X, j, &x));
+    if (X == Y) {
+      PetscCall(VecDot(x, x, &out[j]));
+    } else {
+      PetscCall(MatDenseGetColumnVecRead(Y, j, &y));
+      PetscCall(VecDot(y, x, &out[j]));
+      PetscCall(MatDenseRestoreColumnVecRead(Y, j, &y));
+    }
+    PetscCall(MatDenseRestoreColumnVecRead(X, j, &x));
   }
-  PetscCall(MatDenseRestoreArrayRead(Y, &y));
-  PetscCall(MatDenseRestoreArrayRead(X, &x));
-  PetscCallMPI(MPIU_Allreduce(MPI_IN_PLACE, out, (PetscMPIInt)k, MPIU_SCALAR, MPIU_SUM, PetscObjectComm((PetscObject)X)));
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
 // Y(:,j) = Y(:,j) + alpha_j X(:,j)
 static PetscErrorCode ColumnAXPY(Mat Y, const PetscScalar *alpha, Mat X)
 {
-  PetscScalar       *y;
-  const PetscScalar *x;
-  PetscInt           m, k, ldx, ldy, i, j;
+  Vec      x, y;
+  PetscInt k, j;
 
   PetscFunctionBeginUser;
-  PetscCall(MatGetLocalSize(Y, &m, NULL));
   PetscCall(MatGetSize(Y, NULL, &k));
-  PetscCall(MatDenseGetLDA(X, &ldx));
-  PetscCall(MatDenseGetLDA(Y, &ldy));
-  PetscCall(MatDenseGetArray(Y, &y));
-  PetscCall(MatDenseGetArrayRead(X, &x));
-  for (j = 0; j < k; j++)
-    for (i = 0; i < m; i++) y[i + j * ldy] += alpha[j] * x[i + j * ldx];
-  PetscCall(MatDenseRestoreArrayRead(X, &x));
-  PetscCall(MatDenseRestoreArray(Y, &y));
+  for (j = 0; j < k; j++) {
+    if (alpha[j] == 0.0) continue;
+    PetscCall(MatDenseGetColumnVecRead(X, j, &x));
+    PetscCall(MatDenseGetColumnVec(Y, j, &y));
+    PetscCall(VecAXPY(y, alpha[j], x));
+    PetscCall(MatDenseRestoreColumnVec(Y, j, &y));
+    PetscCall(MatDenseRestoreColumnVecRead(X, j, &x));
+  }
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
 // Y(:,j) = alpha_j Y(:,j)
 static PetscErrorCode ColumnScale(Mat Y, const PetscScalar *alpha)
 {
-  PetscScalar *y;
-  PetscInt     m, k, ldy, i, j;
+  Vec      y;
+  PetscInt k, j;
 
   PetscFunctionBeginUser;
-  PetscCall(MatGetLocalSize(Y, &m, NULL));
   PetscCall(MatGetSize(Y, NULL, &k));
-  PetscCall(MatDenseGetLDA(Y, &ldy));
-  PetscCall(MatDenseGetArray(Y, &y));
-  for (j = 0; j < k; j++)
-    for (i = 0; i < m; i++) y[i + j * ldy] *= alpha[j];
-  PetscCall(MatDenseRestoreArray(Y, &y));
+  for (j = 0; j < k; j++) {
+    PetscCall(MatDenseGetColumnVec(Y, j, &y));
+    PetscCall(VecScale(y, alpha[j]));
+    PetscCall(MatDenseRestoreColumnVec(Y, j, &y));
+  }
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
@@ -447,6 +445,7 @@ int main(int argc, char **argv)
   DM            da;
   Mat           L, A_ms, A_fr, A_seq, Dshift, D_zero, B, Y, Y2, X_ms, X_fr;
   Vec           x, b, d_vec, col, y;
+  VecType       vec_type;
   PetscRandom   rand;
   PetscInt      n = 50, k = MAX_SHIFTS, j, i, its_seq[MAX_SHIFTS], its_ms[MAX_SHIFTS], max_extra_its = 1, n_applies = 0, n_reps = 5, frozen_max_it = 300, its_fr[MAX_SHIFTS], local_rows, global_rows;
   PetscReal     rel_clear, c_base = 0.0, c_frozen, alpha = 0.0, tol = 1e-8, rtol = 1e-10, rel, max_rel = 0.0, max_rel_after, rel_zero;
@@ -507,7 +506,9 @@ int main(int argc, char **argv)
   PetscCall(VecGetSize(b, &global_rows));
 
   // The shifts and a random block of rhs
-  PetscCall(MatCreateDense(PETSC_COMM_WORLD, local_rows, PETSC_DECIDE, global_rows, k, NULL, &Dshift));
+  // The blocks live wherever the vecs of L do, so on the device with a device vec type
+  PetscCall(MatGetVecType(L, &vec_type));
+  PetscCall(MatCreateDenseFromVecType(PETSC_COMM_WORLD, vec_type, local_rows, PETSC_DECIDE, global_rows, k, PETSC_DECIDE, NULL, &Dshift));
   PetscCall(MatDuplicate(Dshift, MAT_DO_NOT_COPY_VALUES, &B));
   PetscCall(MatDuplicate(Dshift, MAT_DO_NOT_COPY_VALUES, &Y));
   PetscCall(MatDuplicate(Dshift, MAT_DO_NOT_COPY_VALUES, &Y2));
@@ -837,6 +838,7 @@ int main(int argc, char **argv)
   PetscCall(MatDestroy(&A_fr));
   PetscCall(MatDestroy(&A_seq));
   PetscCall(MatDestroy(&Dshift));
+  PetscCall(VecDestroy(&hadamard_work));
   PetscCall(MatDestroy(&B));
   PetscCall(MatDestroy(&Y));
   PetscCall(MatDestroy(&Y2));

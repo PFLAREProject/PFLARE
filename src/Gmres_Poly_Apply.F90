@@ -2,9 +2,11 @@ module gmres_poly_apply
 
    use petscmat
    use matshell_data_type, only: mat_ctxtype, ensure_block_temp_mats, ensure_block_kernel_products
+   use petsc_helper, only: kokkos_debug
+   use c_petsc_interfaces, only: mat_dense_shift_scale_kokkos, c_long_long, c_int
    use pflare_parameters, only: PFLARE_ZERO, PFLARE_ONE, PFLARE_MINUS_ONE, PFLARE_TWO, &
          MF_VEC_TEMP, MF_VEC_TEMP_TWO, MF_VEC_TEMP_THREE, MF_VEC_DIAG, MF_VEC_RHS, &
-         MF_MAT_TEMP, MF_MAT_TEMP_TWO, MF_MAT_TEMP_THREE, MF_MAT_RHS
+         MF_MAT_TEMP, MF_MAT_TEMP_TWO, MF_MAT_TEMP_THREE, MF_MAT_RHS, PFLARE_TOL_MATFREE_13
 
 #include "petsc/finclude/petscmat.h"
 
@@ -638,16 +640,18 @@ module gmres_poly_apply
          ! temporary, so which product runs is decided by which one is cur
          call MatProductNumeric(other_mat, ierr)
 
-         ! Multi-shift - other = (A + diag(S_j)) cur, column by column
-         if (present(shift_mat)) call mat_dense_pointwise_mult_add(other_mat, shift_mat, cur_mat)
-
          ! This is the arithmetic of the D^-1 A matshell, done blockwise
-         if (scaled) then
-            if (present(shift_mat)) then
-               call mat_dense_shifted_recip_mult(other_mat, mat_ctx%mf_temp_vec(MF_VEC_DIAG), shift_mat)
+         ! A multi-shift does other = (A + diag(S_j)) cur column by column, and the
+         ! scaling by the reciprocal of the shifted diagonal, in one pass
+         if (present(shift_mat)) then
+            if (scaled) then
+               call mat_dense_shift_scale(mat_ctx%mat, other_mat, shift_mat, cur_mat, &
+                        mat_ctx%mf_temp_vec(MF_VEC_DIAG))
             else
-               call MatDiagonalScale(other_mat, recip_diag, PETSC_NULL_VEC, ierr)
+               call mat_dense_shift_scale(mat_ctx%mat, other_mat, shift_mat, cur_mat)
             end if
+         else if (scaled) then
+            call MatDiagonalScale(other_mat, recip_diag, PETSC_NULL_VEC, ierr)
          end if
 
          ! The inner operator is I - D^-1 A rather than D^-1 A, so finish
@@ -1215,13 +1219,15 @@ module gmres_poly_apply
 
          type(tMat) :: prod_mat, in_mat
 
-         if (present(shift_mat)) call mat_dense_pointwise_mult_add(prod_mat, shift_mat, in_mat)
-         if (scaled) then
-            if (present(shift_mat)) then
-               call mat_dense_shifted_recip_mult(prod_mat, mat_ctx%mf_temp_vec(MF_VEC_DIAG), shift_mat)
+         if (present(shift_mat)) then
+            if (scaled) then
+               call mat_dense_shift_scale(mat_ctx%mat, prod_mat, shift_mat, in_mat, &
+                        mat_ctx%mf_temp_vec(MF_VEC_DIAG))
             else
-               call MatDiagonalScale(prod_mat, recip_diag, PETSC_NULL_VEC, ierr)
+               call mat_dense_shift_scale(mat_ctx%mat, prod_mat, shift_mat, in_mat)
             end if
+         else if (scaled) then
+            call MatDiagonalScale(prod_mat, recip_diag, PETSC_NULL_VEC, ierr)
          end if
 
       end subroutine shift_and_scale
@@ -1334,8 +1340,8 @@ module gmres_poly_apply
       if (scaled) then
          call MatCopy(x_mat, mat_ctx%mf_temp_mat(MF_MAT_RHS), SAME_NONZERO_PATTERN, ierr)
          if (present(shift_mat)) then
-            call mat_dense_shifted_recip_mult(mat_ctx%mf_temp_mat(MF_MAT_RHS), &
-                     mat_ctx%mf_temp_vec(MF_VEC_DIAG), shift_mat)
+            call mat_dense_shift_scale(mat_ctx%mat, mat_ctx%mf_temp_mat(MF_MAT_RHS), shift_mat, &
+                     diag_vec=mat_ctx%mf_temp_vec(MF_VEC_DIAG))
          else
             call MatDiagonalScale(mat_ctx%mf_temp_mat(MF_MAT_RHS), kernel_recip, PETSC_NULL_VEC, ierr)
          end if
@@ -1368,65 +1374,108 @@ module gmres_poly_apply
 
 ! -------------------------------------------------------------------------------------------------------------------------------
 
-   subroutine mat_dense_pointwise_mult_add(y_mat, d_mat, x_mat)
+   subroutine mat_dense_shift_scale(op_mat, y_mat, s_mat, x_mat, diag_vec)
 
-      ! y_mat = y_mat + d_mat .* x_mat for dense blocks with the same layout
-      ! This is how a per column diagonal shift is added to a product, ie
-      ! (A + diag(d_j)) x_j = A x_j + d_j .* x_j
+      ! The per column diagonal shift of a multi-shift block apply, in one pass:
+      !    y_mat = y_mat + s_mat .* x_mat                if x_mat is present
+      !    y_mat(i,j) = y_mat(i,j) / (diag(i) + s(i,j))  if diag_vec is present
+      ! ie after y = A x this gives (A + diag(s_j)) x_j, and then the diagonal scaling by
+      ! the reciprocal of the shifted diagonal, without storing that reciprocal
+      ! op_mat is the operator the blocks belong to, it decides if we run with kokkos
 
       ! ~~~~~~~~~~~~~~~~~~~~~~~~~~~
-      type(tMat) :: y_mat, d_mat, x_mat
+      type(tMat), intent(in)     :: op_mat
+      type(tMat)                 :: y_mat, s_mat
+      type(tMat), optional       :: x_mat
+      type(tVec), optional       :: diag_vec
 
+#if defined(PETSC_HAVE_KOKKOS)
       PetscErrorCode :: ierr
-      PetscInt :: local_rows, local_cols
-      PetscScalar, pointer :: y_array(:,:), d_array(:,:), x_array(:,:)
+      MatType :: mat_type
+      integer(c_long_long) :: y_arr, s_arr, x_arr, d_arr
+      integer(c_int) :: done_int
+      integer :: errorcode
+      type(tMat) :: y_cpu
+      PetscReal :: normy, norm_ref
+#endif
       ! ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-      call MatGetLocalSize(y_mat, local_rows, local_cols, ierr)
-      if (local_rows == 0) return
+#if defined(PETSC_HAVE_KOKKOS)
+      call MatGetType(op_mat, mat_type, ierr)
+      if (mat_type == MATMPIAIJKOKKOS .OR. mat_type == MATSEQAIJKOKKOS .OR. &
+            mat_type == MATAIJKOKKOS) then
 
-      call MatDenseGetArray(y_mat, y_array, ierr)
-      call MatDenseGetArrayRead(d_mat, d_array, ierr)
-      call MatDenseGetArrayRead(x_mat, x_array, ierr)
-      y_array = y_array + d_array * x_array
-      call MatDenseRestoreArrayRead(x_mat, x_array, ierr)
-      call MatDenseRestoreArrayRead(d_mat, d_array, ierr)
-      call MatDenseRestoreArray(y_mat, y_array, ierr)
+         if (kokkos_debug()) call MatDuplicate(y_mat, MAT_COPY_VALUES, y_cpu, ierr)
 
-   end subroutine mat_dense_pointwise_mult_add
+         y_arr = y_mat%v
+         s_arr = s_mat%v
+         x_arr = 0
+         if (present(x_mat)) x_arr = x_mat%v
+         d_arr = 0
+         if (present(diag_vec)) d_arr = diag_vec%v
+         call mat_dense_shift_scale_kokkos(y_arr, x_arr, s_arr, d_arr, done_int)
+         ! A block in host memory the device can't access
+         if (done_int == 0) call mat_dense_shift_scale_cpu(y_mat, s_mat, x_mat, diag_vec)
+
+         if (kokkos_debug()) then
+            call mat_dense_shift_scale_cpu(y_cpu, s_mat, x_mat, diag_vec)
+            call MatNorm(y_cpu, NORM_FROBENIUS, norm_ref, ierr)
+            call MatAXPY(y_cpu, PFLARE_MINUS_ONE, y_mat, SAME_NONZERO_PATTERN, ierr)
+            call MatNorm(y_cpu, NORM_FROBENIUS, normy, ierr)
+            if (normy > PFLARE_TOL_MATFREE_13 * max(norm_ref, PFLARE_ONE)) then
+               print *, "Kokkos and CPU versions of mat_dense_shift_scale do not match"
+               call MPI_Abort(MPI_COMM_WORLD, MPI_ERR_OTHER, errorcode)
+            end if
+            call MatDestroy(y_cpu, ierr)
+         end if
+         return
+      end if
+#endif
+
+      call mat_dense_shift_scale_cpu(y_mat, s_mat, x_mat, diag_vec)
+
+   end subroutine mat_dense_shift_scale
 
 ! -------------------------------------------------------------------------------------------------------------------------------
 
-   subroutine mat_dense_shifted_recip_mult(y_mat, diag_vec, s_mat)
+   subroutine mat_dense_shift_scale_cpu(y_mat, s_mat, x_mat, diag_vec)
 
-      ! y_mat(i,j) = y_mat(i,j) / (diag_vec(i) + s_mat(i,j)) for dense blocks with the same
-      ! layout, ie the diagonal scaling by the reciprocal of the diagonal of A + diag(s_j)
-      ! for each column, computed as we go rather than stored
-      ! This goes through the host arrays, so on a device it syncs
+      ! The cpu version of mat_dense_shift_scale
 
       ! ~~~~~~~~~~~~~~~~~~~~~~~~~~~
-      type(tMat) :: y_mat, s_mat
-      type(tVec) :: diag_vec
+      type(tMat)                 :: y_mat, s_mat
+      type(tMat), optional       :: x_mat
+      type(tVec), optional       :: diag_vec
 
       PetscErrorCode :: ierr
       PetscInt :: local_rows, local_cols, j_loc
-      PetscScalar, pointer :: y_array(:,:), s_array(:,:)
+      PetscScalar, pointer :: y_array(:,:), s_array(:,:), x_array(:,:)
       PetscScalar, pointer :: d_array(:)
       ! ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
+      ! With no local rows petsc hands back an unassociated pointer
       call MatGetLocalSize(y_mat, local_rows, local_cols, ierr)
       if (local_rows == 0) return
 
+      ! The petsc fortran interface only hands back a dense array when the leading
+      ! dimension matches the number of local rows
       call MatDenseGetArray(y_mat, y_array, ierr)
       call MatDenseGetArrayRead(s_mat, s_array, ierr)
-      call VecGetArrayRead(diag_vec, d_array, ierr)
-      do j_loc = 1, size(y_array, 2)
-         y_array(:, j_loc) = y_array(:, j_loc) / (d_array + s_array(:, j_loc))
-      end do
-      call VecRestoreArrayRead(diag_vec, d_array, ierr)
+      if (present(x_mat)) then
+         call MatDenseGetArrayRead(x_mat, x_array, ierr)
+         y_array = y_array + s_array * x_array
+         call MatDenseRestoreArrayRead(x_mat, x_array, ierr)
+      end if
+      if (present(diag_vec)) then
+         call VecGetArrayRead(diag_vec, d_array, ierr)
+         do j_loc = 1, size(y_array, 2)
+            y_array(:, j_loc) = y_array(:, j_loc) / (d_array + s_array(:, j_loc))
+         end do
+         call VecRestoreArrayRead(diag_vec, d_array, ierr)
+      end if
       call MatDenseRestoreArrayRead(s_mat, s_array, ierr)
       call MatDenseRestoreArray(y_mat, y_array, ierr)
 
-   end subroutine mat_dense_shifted_recip_mult
+   end subroutine mat_dense_shift_scale_cpu
 
 end module gmres_poly_apply

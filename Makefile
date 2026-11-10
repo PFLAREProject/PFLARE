@@ -114,7 +114,6 @@ OBJS := $(SRCDIR)/Pflare_Parameters.o \
 		  $(SRCDIR)/Gmres_Poly_Data_Type.o \
 		  $(SRCDIR)/AIR_Data_Type.o \
 		  $(SRCDIR)/Matshell_Data_Type.o \
-		  $(SRCDIR)/Gmres_Poly_Apply.o \
 		  $(SRCDIR)/Sorting.o \
 		  $(SRCDIR)/C_PETSc_Interfaces.o \
 		  $(SRCDIR)/PCPFLAREINV_Interfaces.o \
@@ -131,10 +130,13 @@ export OBJS := $(OBJS) $(SRCDIR)/PETSc_Helperk.o \
 							  $(SRCDIR)/DDC_Modulek.o \
 							  $(SRCDIR)/Gmres_Polyk.o \
 							  $(SRCDIR)/Gmres_Poly_Newtonk.o \
-							  $(SRCDIR)/SAI_Zk.o
+							  $(SRCDIR)/SAI_Zk.o \
+							  $(SRCDIR)/Gmres_Poly_Applyk.o \
+							  $(SRCDIR)/AIR_MultiShiftk.o
 endif	
 
 OBJS := $(OBJS) $(SRCDIR)/PETSc_Helper.o \
+		  $(SRCDIR)/Gmres_Poly_Apply.o \
 		  $(SRCDIR)/Gmres_Poly.o \
 		  $(SRCDIR)/Gmres_Poly_Newton.o \
 		  $(SRCDIR)/FC_Smooth.o \

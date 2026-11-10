@@ -5,7 +5,7 @@ module fc_smooth_block
    use air_data_type, only: air_multigrid_data
    use petsc_helper, only: kokkos_debug
    use matshell_data_type, only: mat_ctxtype, attach_mat_product
-   use gmres_poly_apply, only: shell_poly_block_apply, mat_dense_pointwise_mult_add
+   use gmres_poly_apply, only: shell_poly_block_apply, mat_dense_shift_scale
    use pflare_parameters, only: PFLARE_TOL_MATFREE_13, PFLARE_MINUS_ONE, PFLARE_ONE, &
          AIR_MAT_SOL, AIR_MAT_TEMP, AIR_MAT_RESIDUAL, AIR_MAT_RHS, AIR_MAT_OFF_DIAG
 
@@ -1022,7 +1022,7 @@ module fc_smooth_block
          ! Then A_ff * x_f^n - this changes at each richardson iteration
          call MatProductNumeric(air_data%block_temp_fine(AIR_MAT_RESIDUAL)%array(our_level), ierr)
          ! Multi-shift - (A_ff + diag(S_j)) x_f
-         if (present(shift_mat)) call mat_dense_pointwise_mult_add( &
+         if (present(shift_mat)) call mat_dense_shift_scale(air_data%A_ff(our_level), &
                   air_data%block_temp_fine(AIR_MAT_RESIDUAL)%array(our_level), shift_mat, &
                   air_data%block_temp_fine(AIR_MAT_SOL)%array(our_level))
 
@@ -1110,7 +1110,7 @@ module fc_smooth_block
          ! Then A_cc * x_c^n - this changes at each richardson iteration
          call MatProductNumeric(air_data%block_temp_coarse(AIR_MAT_RESIDUAL)%array(our_level), ierr)
          ! Multi-shift - (A_cc + diag(S_j)) x_c
-         if (present(shift_mat)) call mat_dense_pointwise_mult_add( &
+         if (present(shift_mat)) call mat_dense_shift_scale(air_data%A_cc(our_level), &
                   air_data%block_temp_coarse(AIR_MAT_RESIDUAL)%array(our_level), shift_mat, &
                   air_data%block_temp_coarse(AIR_MAT_SOL)%array(our_level))
 

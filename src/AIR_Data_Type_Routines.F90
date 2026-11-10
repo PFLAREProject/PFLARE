@@ -393,11 +393,19 @@ module air_data_type_routines
       PetscErrorCode :: ierr
       integer :: i_loc
       type(tMat) :: temp_mat
+      type(tVec) :: temp_vec
       ! ~~~~~~
 
       call MatDestroy(air_data%ms_dshift, ierr)
       call destroy_mat_array(air_data%ms_shift_f)
       call destroy_mat_array(air_data%ms_shift_c)
+      if (allocated(air_data%ms_diag_f)) then
+         do i_loc = 1, size(air_data%ms_diag_f)
+            temp_vec = air_data%ms_diag_f(i_loc)
+            if (.NOT. PetscObjectIsNull(temp_vec)) call VecDestroy(temp_vec, ierr)
+         end do
+         deallocate(air_data%ms_diag_f)
+      end if
       call destroy_mat_array(air_data%ms_restrict_shell)
       air_data%multishift_active = .FALSE.
 

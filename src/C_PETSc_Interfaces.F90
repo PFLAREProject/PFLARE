@@ -64,11 +64,12 @@ module c_petsc_interfaces
          integer(c_int) :: flag
       end subroutine c_PCGetStructureFlag
 
-      subroutine create_multishift_restrictor_c(R_array, S_array, base_array, diag_array, is_array, &
-               shell_array, error_code) &
+      subroutine create_multishift_restrictor_c(R_array, air_data, our_level, shell_array, error_code) &
          bind(c, name="create_multishift_restrictor_c")
          use iso_c_binding
-         integer(c_long_long) :: R_array, S_array, base_array, diag_array, is_array, shell_array
+         integer(c_long_long) :: R_array, shell_array
+         type(c_ptr), value :: air_data
+         integer(c_int), value :: our_level
          integer(c_int) :: error_code
       end subroutine create_multishift_restrictor_c
  
@@ -208,6 +209,20 @@ module c_petsc_interfaces
          integer(c_long_long) :: xreduced
          integer(c_int) :: done
       end subroutine mat_iscopy_local_kokkos
+
+      subroutine mat_dense_shift_scale_kokkos(y_mat, x_mat, s_mat, d_vec, done) &
+         bind(c, name="mat_dense_shift_scale_kokkos")
+         use iso_c_binding
+         integer(c_long_long) :: y_mat, x_mat, s_mat, d_vec
+         integer(c_int) :: done
+      end subroutine mat_dense_shift_scale_kokkos
+
+      subroutine mat_dense_ms_rscale_kokkos(y_mat, x_mat, s_mat, base_vec, diag_vec, done) &
+         bind(c, name="mat_dense_ms_rscale_kokkos")
+         use iso_c_binding
+         integer(c_long_long) :: y_mat, x_mat, s_mat, base_vec, diag_vec
+         integer(c_int) :: done
+      end subroutine mat_dense_ms_rscale_kokkos
 
    end interface
 

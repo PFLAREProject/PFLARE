@@ -424,6 +424,9 @@ module air_data_type
       ! These are all we store per column - the reciprocals of the shifted diagonals and
       ! the per column scaling of R are computed from them where they are used
       type(tMat), allocatable, dimension(:) :: ms_shift_f, ms_shift_c
+      ! The diagonal of A_ff when the multi-shift was set up, which with the shifts and
+      ! diag_update_base_aff gives the per column scaling of R
+      type(tVec), allocatable, dimension(:) :: ms_diag_f
       ! The matshell restrictors swapped into the PCMG that do the per column R scaling
       type(tMat), allocatable, dimension(:) :: ms_restrict_shell
 

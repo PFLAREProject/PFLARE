@@ -6,9 +6,11 @@ module air_multishift
    use air_diagonal_update, only: setup_diag_update_data
    use fc_smooth_block, only: create_air_block_temp, ensure_air_block_temps, MatISCopyLocalWrapper, &
          mat_product_block
-   use c_petsc_interfaces, only: create_multishift_restrictor_c
-   use iso_c_binding, only: c_int
-   use pflare_parameters, only: PFLARE_ONE, PFLARE_MINUS_ONE
+   use c_petsc_interfaces, only: create_multishift_restrictor_c, mat_dense_ms_rscale_kokkos
+   use petsc_helper, only: kokkos_debug
+   use iso_c_binding, only: c_int, c_long_long, c_ptr, c_loc, c_f_pointer
+   use pflare_parameters, only: PFLARE_ONE, PFLARE_MINUS_ONE, PFLARE_TOL_MATFREE_13, &
+         AIR_MAT_RHS, AIR_MAT_TEMP
 
 #include "petsc/finclude/petscksp.h"
 
@@ -57,8 +59,9 @@ module air_multishift
       ! multi-shift is set (call this again after changing them)
 
       ! ~~~~~~
-      type(air_multigrid_data), intent(inout) :: air_data
-      type(tMat), intent(in)                  :: dshift
+      ! The restrictor shells keep a pointer to air_data
+      type(air_multigrid_data), intent(inout), target :: air_data
+      type(tMat), intent(in)                          :: dshift
 
       integer :: our_level, no_levels, errorcode
       integer(c_int) :: error_int
@@ -107,7 +110,8 @@ module air_multishift
       ! The smoothing scratch, which the IS copies may need
       call ensure_air_block_temps(air_data, d_ref, ierr)
 
-      allocate(air_data%ms_shift_f(no_levels), air_data%ms_shift_c(no_levels))
+      allocate(air_data%ms_shift_f(no_levels), air_data%ms_shift_c(no_levels), &
+               air_data%ms_diag_f(no_levels - 1))
       nonsym = .NOT. air_data%options%symmetric
       if (nonsym) allocate(air_data%ms_restrict_shell(no_levels))
       ! The handles are default initialised to null by the allocate - we can't assign
@@ -132,22 +136,22 @@ module air_multishift
          call add_vec_to_cols(s_mat, delta_vec)
          air_data%ms_shift_f(our_level) = s_mat
 
+         air_data%ms_diag_f(our_level) = diag_vec
+
          ! ~~~~~~~~~~~~
          ! The restrictor that scales the F point columns of R per column, R (C .* x)
-         ! It computes C from the shifts and the base and current diagonals of A_ff
+         ! It computes C from the shifts and the base and current diagonals of A_ff,
+         ! see multishift_restrict_scale_c
          ! ~~~~~~~~~~~~
          if (nonsym) then
-            call create_multishift_restrictor_c(air_data%restrictors(our_level)%v, s_mat%v, &
-                     air_data%diag_update_base_aff(our_level)%v, diag_vec%v, &
-                     air_data%is_fine_index(our_level)%v, shell%v, error_int)
+            call create_multishift_restrictor_c(air_data%restrictors(our_level)%v, c_loc(air_data), &
+                     int(our_level, c_int), shell%v, error_int)
             if (error_int /= 0) then
                print *, "Failed to create the multi-shift restrictor"
                call MPI_Abort(MPI_COMM_WORLD, MPI_ERR_OTHER, errorcode)
             end if
             air_data%ms_restrict_shell(our_level) = shell
          end if
-         ! The shell keeps its own reference
-         call VecDestroy(diag_vec, ierr)
 
          ! ~~~~~~~~~~~~
          ! The same for A_cc if we're C smoothing
@@ -268,5 +272,150 @@ module air_multishift
       end subroutine add_vec_to_cols
 
    end subroutine setup_air_multishift
+
+! -------------------------------------------------------------------------------------------------------------------------------
+
+   subroutine multishift_restrict_scale_c(air_ptr, our_level_c, b_ptr, mode) &
+         bind(c, name="multishift_restrict_scale_c")
+
+      ! Called by the multi-shift restrictor shell (C_PETSc_Routines.c) around its product R B
+      ! mode 0: stashes the F rows of B in the smoothing scratch of the level and replaces
+      !         them with C .* B_F, the per column scaling of the F point columns of R
+      ! mode 1: puts the stashed F rows back, so B comes back exactly as it was
+      ! The smoothing scratch is free here, as PCMG restricts down all the levels before
+      ! it smooths any of them
+
+      ! ~~~~~~
+      type(c_ptr), value            :: air_ptr
+      integer(c_int), value         :: our_level_c, mode
+      integer(c_long_long)          :: b_ptr
+
+      type(air_multigrid_data), pointer :: air_data
+      type(tMat) :: b_mat, stash, scaled
+      integer :: our_level, errorcode
+      PetscInt :: b_cols, s_cols
+      PetscErrorCode :: ierr
+      ! ~~~~~~
+
+      call c_f_pointer(air_ptr, air_data)
+      our_level = our_level_c
+      b_mat%v = b_ptr
+      stash = air_data%block_temp_fine(AIR_MAT_RHS)%array(our_level)
+
+      if (mode == 0) then
+         call MatGetSize(b_mat, PETSC_NULL_INTEGER, b_cols, ierr)
+         call MatGetSize(air_data%ms_shift_f(our_level), PETSC_NULL_INTEGER, s_cols, ierr)
+         if (b_cols /= s_cols) then
+            print *, "A multi-shift block apply needs as many columns as there are shifts"
+            call MPI_Abort(MPI_COMM_WORLD, MPI_ERR_OTHER, errorcode)
+         end if
+         call MatISCopyLocalWrapper(air_data, our_level, .TRUE., b_mat, SCATTER_REVERSE, stash)
+         scaled = air_data%block_temp_fine(AIR_MAT_TEMP)%array(our_level)
+         call mat_dense_ms_rscale(air_data%A_ff(our_level), scaled, stash, air_data%ms_shift_f(our_level), &
+                  air_data%diag_update_base_aff(our_level), air_data%ms_diag_f(our_level))
+         call MatISCopyLocalWrapper(air_data, our_level, .TRUE., b_mat, SCATTER_FORWARD, scaled, &
+                  air_data%block_temp_full(1)%array(our_level))
+      else
+         call MatISCopyLocalWrapper(air_data, our_level, .TRUE., b_mat, SCATTER_FORWARD, stash, &
+                  air_data%block_temp_full(1)%array(our_level))
+      end if
+
+   end subroutine multishift_restrict_scale_c
+
+! -------------------------------------------------------------------------------------------------------------------------------
+
+   subroutine mat_dense_ms_rscale(op_mat, y_mat, x_mat, s_mat, base_vec, diag_vec)
+
+      ! y(i,j) = x(i,j) * min(1, base(i) / (diag(i) + s(i,j))) / min(1, base(i) / diag(i))
+      ! for dense blocks of F point values, the per column scaling of the F point columns of R
+      ! relative to the scaling already in R (see mat_dense_ms_rscale_kokkos)
+      ! op_mat is the operator the blocks belong to, it decides if we run with kokkos
+
+      ! ~~~~~~
+      type(tMat), intent(in) :: op_mat
+      type(tMat)             :: y_mat, x_mat, s_mat
+      type(tVec)             :: base_vec, diag_vec
+
+#if defined(PETSC_HAVE_KOKKOS)
+      PetscErrorCode :: ierr
+      MatType :: mat_type
+      integer(c_long_long) :: y_arr, x_arr, s_arr, base_arr, diag_arr
+      integer(c_int) :: done_int
+      integer :: errorcode
+      type(tMat) :: y_cpu
+      PetscReal :: normy, norm_ref
+#endif
+      ! ~~~~~~
+
+#if defined(PETSC_HAVE_KOKKOS)
+      call MatGetType(op_mat, mat_type, ierr)
+      if (mat_type == MATMPIAIJKOKKOS .OR. mat_type == MATSEQAIJKOKKOS .OR. &
+            mat_type == MATAIJKOKKOS) then
+
+         y_arr = y_mat%v
+         x_arr = x_mat%v
+         s_arr = s_mat%v
+         base_arr = base_vec%v
+         diag_arr = diag_vec%v
+         call mat_dense_ms_rscale_kokkos(y_arr, x_arr, s_arr, base_arr, diag_arr, done_int)
+         ! A block in host memory the device can't access
+         if (done_int == 0) call mat_dense_ms_rscale_cpu(y_mat, x_mat, s_mat, base_vec, diag_vec)
+
+         if (kokkos_debug()) then
+            call MatDuplicate(y_mat, MAT_DO_NOT_COPY_VALUES, y_cpu, ierr)
+            call mat_dense_ms_rscale_cpu(y_cpu, x_mat, s_mat, base_vec, diag_vec)
+            call MatNorm(y_cpu, NORM_FROBENIUS, norm_ref, ierr)
+            call MatAXPY(y_cpu, PFLARE_MINUS_ONE, y_mat, SAME_NONZERO_PATTERN, ierr)
+            call MatNorm(y_cpu, NORM_FROBENIUS, normy, ierr)
+            if (normy > PFLARE_TOL_MATFREE_13 * max(norm_ref, PFLARE_ONE)) then
+               print *, "Kokkos and CPU versions of mat_dense_ms_rscale do not match"
+               call MPI_Abort(MPI_COMM_WORLD, MPI_ERR_OTHER, errorcode)
+            end if
+            call MatDestroy(y_cpu, ierr)
+         end if
+         return
+      end if
+#endif
+
+      call mat_dense_ms_rscale_cpu(y_mat, x_mat, s_mat, base_vec, diag_vec)
+
+   end subroutine mat_dense_ms_rscale
+
+! -------------------------------------------------------------------------------------------------------------------------------
+
+   subroutine mat_dense_ms_rscale_cpu(y_mat, x_mat, s_mat, base_vec, diag_vec)
+
+      ! The cpu version of mat_dense_ms_rscale
+
+      ! ~~~~~~
+      type(tMat) :: y_mat, x_mat, s_mat
+      type(tVec) :: base_vec, diag_vec
+
+      PetscErrorCode :: ierr
+      PetscInt :: local_rows, local_cols, j_loc
+      PetscScalar, pointer :: y_array(:,:), x_array(:,:), s_array(:,:)
+      PetscScalar, pointer :: base_array(:), diag_array(:)
+      ! ~~~~~~
+
+      ! With no local rows petsc hands back an unassociated pointer
+      call MatGetLocalSize(y_mat, local_rows, local_cols, ierr)
+      if (local_rows == 0) return
+
+      call MatDenseGetArrayWrite(y_mat, y_array, ierr)
+      call MatDenseGetArrayRead(x_mat, x_array, ierr)
+      call MatDenseGetArrayRead(s_mat, s_array, ierr)
+      call VecGetArrayRead(base_vec, base_array, ierr)
+      call VecGetArrayRead(diag_vec, diag_array, ierr)
+      do j_loc = 1, size(y_array, 2)
+         y_array(:, j_loc) = x_array(:, j_loc) * min(PFLARE_ONE, base_array / (diag_array + s_array(:, j_loc))) &
+                  / min(PFLARE_ONE, base_array / diag_array)
+      end do
+      call VecRestoreArrayRead(diag_vec, diag_array, ierr)
+      call VecRestoreArrayRead(base_vec, base_array, ierr)
+      call MatDenseRestoreArrayRead(s_mat, s_array, ierr)
+      call MatDenseRestoreArrayRead(x_mat, x_array, ierr)
+      call MatDenseRestoreArrayWrite(y_mat, y_array, ierr)
+
+   end subroutine mat_dense_ms_rscale_cpu
 
 end module air_multishift

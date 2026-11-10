@@ -186,7 +186,8 @@ module pcair_shell
       ! block
 
       ! ~~~~~~
-      type(pc_air_multigrid_data), intent(inout)    :: pc_air_data
+      ! The restrictor shells keep a pointer to the air data
+      type(pc_air_multigrid_data), intent(inout), target :: pc_air_data
       type(tMat), intent(in)                        :: dshift
       ! ~~~~~~
 
