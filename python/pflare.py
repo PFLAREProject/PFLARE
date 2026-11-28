@@ -31,6 +31,7 @@ class PCPFLAREINVType(IntEnum):
     PFLAREINV_JACOBI          = 8
     PFLAREINV_L1JACOBI        = 9
     PFLAREINV_NEWTON_ADAPTIVE = 10
+    PFLAREINV_NEWTON_COMPOSITE = 11
 
 class PCAIRZType(IntEnum):
     """Z / restrictor types for PCAIR (PCAIRZType in C)"""
@@ -179,6 +180,8 @@ pcair_set_poly_coeffs                  = pflare_defs.pcair_set_poly_coeffs
 # -----------------------------------------------------------------------
 pcpflareinv_get_poly_order         = pflare_defs.pcpflareinv_get_poly_order
 pcpflareinv_get_arnoldi_block_size = pflare_defs.pcpflareinv_get_arnoldi_block_size
+pcpflareinv_get_composite_outer_order = pflare_defs.pcpflareinv_get_composite_outer_order
+pcpflareinv_get_composite_heldout  = pflare_defs.pcpflareinv_get_composite_heldout
 pcpflareinv_get_sparsity_order     = pflare_defs.pcpflareinv_get_sparsity_order
 pcpflareinv_get_type               = pflare_defs.pcpflareinv_get_type
 pcpflareinv_get_matrix_free        = pflare_defs.pcpflareinv_get_matrix_free
@@ -191,6 +194,7 @@ pcpflareinv_get_inverse_mat        = pflare_defs.pcpflareinv_get_inverse_mat
 # -----------------------------------------------------------------------
 pcpflareinv_set_poly_order         = pflare_defs.pcpflareinv_set_poly_order
 pcpflareinv_set_arnoldi_block_size = pflare_defs.pcpflareinv_set_arnoldi_block_size
+pcpflareinv_set_composite_outer_order = pflare_defs.pcpflareinv_set_composite_outer_order
 pcpflareinv_set_sparsity_order     = pflare_defs.pcpflareinv_set_sparsity_order
 pcpflareinv_set_type               = pflare_defs.pcpflareinv_set_type
 pcpflareinv_set_matrix_free        = pflare_defs.pcpflareinv_set_matrix_free
@@ -262,6 +266,7 @@ _PCPFLAREINV_OPTION_DOCS = {
     'type':              ("the approximate inverse type (a PCPFLAREINVType)", "-pc_pflareinv_type", "PFLAREINV_ARNOLDI"),
     'poly_order':        ("the order of the polynomial if using a polynomial inverse type", "-pc_pflareinv_poly_order", "6"),
     'arnoldi_block_size': ("the block size of the s-step Arnoldi for the Newton basis types (0 is the ordinary Arnoldi)", "-pc_pflareinv_arnoldi_block_size", "0"),
+    'composite_outer_order': ("the order of the outer polynomial of the newton_composite type", "-pc_pflareinv_composite_outer_order", "4"),
     'sparsity_order':    ("the power of A used as the sparsity in assembled inverses", "-pc_pflareinv_sparsity_order", "1"),
     'matrix_free':       ("whether the inverse is applied matrix-free, or an assembled matrix is built and used", "-pc_pflareinv_matrix_free", "False"),
     'reuse_poly_coeffs': ("whether to skip recomputing the polynomial inverse coefficients during setup with reuse", "-pc_pflareinv_reuse_poly_coeffs", "False"),

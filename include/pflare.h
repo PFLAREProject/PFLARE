@@ -25,7 +25,8 @@
 . `PFLAREINV_WJACOBI`         - weighted Jacobi
 . `PFLAREINV_JACOBI`          - unweighted Jacobi
 . `PFLAREINV_L1JACOBI`        - l1 Jacobi
-- `PFLAREINV_NEWTON_ADAPTIVE` - GMRES polynomial with the Newton basis, with the degree and the extra roots chosen adaptively
+. `PFLAREINV_NEWTON_ADAPTIVE` - GMRES polynomial with the Newton basis, with the degree and the extra roots chosen adaptively
+- `PFLAREINV_NEWTON_COMPOSITE` - two-level composite of adaptive Newton basis GMRES polynomials; always applied matrix-free, `PCPFLAREINV` only
 
   Level: intermediate
 
@@ -47,6 +48,7 @@ typedef enum {
    PFLAREINV_JACOBI,
    PFLAREINV_L1JACOBI,
    PFLAREINV_NEWTON_ADAPTIVE,
+   PFLAREINV_NEWTON_COMPOSITE,
 }  PCPFLAREINVType;
 
 /*E
@@ -129,6 +131,8 @@ PETSC_EXTERN void remove_from_sparse_match(Mat, Mat, int, int, PetscReal);
 /* Define PCPFLAREINV get routines */
 PETSC_EXTERN PetscErrorCode PCPFLAREINVGetPolyOrder(PC, PetscInt *);
 PETSC_EXTERN PetscErrorCode PCPFLAREINVGetArnoldiBlockSize(PC, PetscInt *);
+PETSC_EXTERN PetscErrorCode PCPFLAREINVGetCompositeOuterOrder(PC, PetscInt *);
+PETSC_EXTERN PetscErrorCode PCPFLAREINVGetCompositeHeldOut(PC, PetscReal *);
 PETSC_EXTERN PetscErrorCode PCPFLAREINVGetSparsityOrder(PC, PetscInt *);
 PETSC_EXTERN PetscErrorCode PCPFLAREINVGetType(PC, PCPFLAREINVType *);
 PETSC_EXTERN PetscErrorCode PCPFLAREINVGetMatrixFree(PC, PetscBool *);
@@ -138,6 +142,7 @@ PETSC_EXTERN PetscErrorCode PCPFLAREINVGetInverseMat(PC, Mat *);
 /* Define PCPFLAREINV set routines */
 PETSC_EXTERN PetscErrorCode PCPFLAREINVSetPolyOrder(PC, PetscInt);
 PETSC_EXTERN PetscErrorCode PCPFLAREINVSetArnoldiBlockSize(PC, PetscInt);
+PETSC_EXTERN PetscErrorCode PCPFLAREINVSetCompositeOuterOrder(PC, PetscInt);
 PETSC_EXTERN PetscErrorCode PCPFLAREINVSetSparsityOrder(PC, PetscInt);
 PETSC_EXTERN PetscErrorCode PCPFLAREINVSetType(PC, PCPFLAREINVType);
 PETSC_EXTERN PetscErrorCode PCPFLAREINVSetMatrixFree(PC, PetscBool);

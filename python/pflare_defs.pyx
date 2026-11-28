@@ -184,6 +184,8 @@ cdef extern:
 	# PCPFLAREINV - Get routines (PC passed by value, not pointer)
 	PetscErrorCode PCPFLAREINVGetPolyOrder(PetscPC pc, PetscInt *order)
 	PetscErrorCode PCPFLAREINVGetArnoldiBlockSize(PetscPC pc, PetscInt *block_size)
+	PetscErrorCode PCPFLAREINVGetCompositeOuterOrder(PetscPC pc, PetscInt *outer_order)
+	PetscErrorCode PCPFLAREINVGetCompositeHeldOut(PetscPC pc, PetscReal *heldout)
 	PetscErrorCode PCPFLAREINVGetSparsityOrder(PetscPC pc, PetscInt *order)
 	PetscErrorCode PCPFLAREINVGetType(PetscPC pc, int *pflare_type)
 	PetscErrorCode PCPFLAREINVGetMatrixFree(PetscPC pc, PetscBool *flag)
@@ -200,6 +202,7 @@ cdef extern:
 	# PCPFLAREINV - Set routines (PC passed by value, not pointer)
 	PetscErrorCode PCPFLAREINVSetPolyOrder(PetscPC pc, PetscInt order)
 	PetscErrorCode PCPFLAREINVSetArnoldiBlockSize(PetscPC pc, PetscInt block_size)
+	PetscErrorCode PCPFLAREINVSetCompositeOuterOrder(PetscPC pc, PetscInt outer_order)
 	PetscErrorCode PCPFLAREINVSetSparsityOrder(PetscPC pc, PetscInt order)
 	PetscErrorCode PCPFLAREINVSetType(PetscPC pc, int pflare_type)
 	PetscErrorCode PCPFLAREINVSetMatrixFree(PetscPC pc, PetscBool flag)
@@ -866,6 +869,19 @@ cpdef pcpflareinv_get_inverse_mat(PC pc):
 	# increment the count to keep the PC's matrix valid
 	PetscObjectReference(<void*>mat.mat)
 	return mat
+
+cpdef int pcpflareinv_get_composite_outer_order(PC pc):
+	cdef PetscInt result = 0
+	CHKERR(PCPFLAREINVGetCompositeOuterOrder(pc.pc, &result))
+	return <int>result
+
+cpdef double pcpflareinv_get_composite_heldout(PC pc):
+	cdef PetscReal result = 0
+	CHKERR(PCPFLAREINVGetCompositeHeldOut(pc.pc, &result))
+	return <double>result
+
+cpdef pcpflareinv_set_composite_outer_order(PC pc, int outer_order):
+	CHKERR(PCPFLAREINVSetCompositeOuterOrder(pc.pc, <PetscInt>outer_order))
 
 cpdef pcpflareinv_set_poly_order(PC pc, int order):
 	CHKERR(PCPFLAREINVSetPolyOrder(pc.pc, <PetscInt>order))

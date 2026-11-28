@@ -2411,6 +2411,7 @@ PETSC_EXTERN PetscErrorCode PCAIRSetInverseType(PC pc, PCPFLAREINVType inverse_t
 {
    PetscFunctionBegin;
    PetscCall(PCAIRCheckType(pc));
+   PetscCheck(inverse_type != PFLAREINV_NEWTON_COMPOSITE, PetscObjectComm((PetscObject)pc), PETSC_ERR_SUP, "The newton_composite inverse type is only available in PCPFLAREINV");
    PCAIRSetInverseType_c(&pc, inverse_type);
    PetscFunctionReturn(PETSC_SUCCESS);
 }
@@ -2439,6 +2440,7 @@ PETSC_EXTERN PetscErrorCode PCAIRSetCInverseType(PC pc, PCPFLAREINVType inverse_
 {
    PetscFunctionBegin;
    PetscCall(PCAIRCheckType(pc));
+   PetscCheck(inverse_type != PFLAREINV_NEWTON_COMPOSITE, PetscObjectComm((PetscObject)pc), PETSC_ERR_SUP, "The newton_composite inverse type is only available in PCPFLAREINV");
    PCAIRSetCInverseType_c(&pc, inverse_type);
    PetscFunctionReturn(PETSC_SUCCESS);
 }
@@ -2697,6 +2699,7 @@ PETSC_EXTERN PetscErrorCode PCAIRSetCoarsestInverseType(PC pc, PCPFLAREINVType i
 {
    PetscFunctionBegin;
    PetscCall(PCAIRCheckType(pc));
+   PetscCheck(inverse_type != PFLAREINV_NEWTON_COMPOSITE, PetscObjectComm((PetscObject)pc), PETSC_ERR_SUP, "The newton_composite inverse type is only available in PCPFLAREINV");
    PCAIRSetCoarsestInverseType_c(&pc, inverse_type);
    PetscFunctionReturn(PETSC_SUCCESS);
 }

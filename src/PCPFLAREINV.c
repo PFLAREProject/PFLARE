@@ -41,6 +41,7 @@ PETSC_EXTERN void pflareinv_shell_block_matapply_c(Mat *mat, Mat *X, Mat *Y, int
 // PFLAREINV_NEWTON     - GMRES polynomial with the newton basis with extra roots for stability 
 // PFLAREINV_NEWTON_NO_EXTRA     - GMRES polynomial with the newton basis without extra roots    
 // PFLAREINV_NEWTON_ADAPTIVE     - GMRES polynomial with the newton basis with the degree and extra roots chosen adaptively
+// PFLAREINV_NEWTON_COMPOSITE    - two-level composite of adaptive newton basis GMRES polynomials - always matrix-free
 // PFLAREINV_NEUMANN    - Neumann polynomial
 // PFLAREINV_SAI        - SAI - cannot be used matrix-free atm
 // PFLAREINV_ISAI       - Incomplete SAI - cannot be used matrix-free atm
@@ -96,7 +97,132 @@ typedef struct {
    PetscObjectState block_work_inverse_nz_state;
    PetscInt         block_work_lda;
 
+   // ~~~~~~~~~~
+   // The two-level composite polynomial (PFLAREINV_NEWTON_COMPOSITE)
+   // The inverse is M = q1(A) q2(B) with B = A q1(A): q1 is a polynomial of order poly_order built
+   // for A and q2 one of order composite_outer_order built for the preconditioned operator B
+   // Its residual polynomial is p2(1 - p1(z)), of degree poly_order * composite_outer_order in A
+   // ~~~~~~~~~~
+   // The order of the outer polynomial q2
+   int composite_outer_order;
+   // q1(A), the matshell of the inner polynomial, built by the same routine as newton_adaptive
+   Mat composite_inner;
+   // B = A q1(A), a matshell
+   Mat composite_op;
+   // q2(B), the matshell of the outer polynomial
+   Mat composite_outer;
+   // The roots of the two polynomials (real parts in the first column, imaginary in the second)
+   PetscReal *composite_inner_coeffs;
+   PetscInt   composite_inner_rows, composite_inner_cols;
+   PetscReal *composite_outer_coeffs;
+   PetscInt   composite_outer_rows, composite_outer_cols;
+   // ||c - A M c|| / ||c|| on a random vector c that was not used to build either polynomial
+   // Negative until a composite has been set up
+   PetscReal composite_heldout;
+
 } PC_PFLAREINV;
+
+// ~~~~~~~~~~
+// The matshells of the two-level composite polynomial
+// ~~~~~~~~~~
+
+// The context of the preconditioned operator B = A q1(A)
+typedef struct {
+   Mat A, inner;
+   Vec work;
+} PFLARECompositeOp;
+
+// The context of the composite inverse M = q1(A) q2(B)
+typedef struct {
+   Mat inner, outer;
+   Vec work;
+} PFLARECompositeInv;
+
+// y = A q1(A) x
+static PetscErrorCode MatMult_PFLARECompositeOp(Mat mat, Vec x, Vec y)
+{
+   PFLARECompositeOp *op;
+   PetscFunctionBegin;
+   PetscCall(MatShellGetContext(mat, &op));
+   PetscCall(MatMult(op->inner, x, op->work));
+   PetscCall(MatMult(op->A, op->work, y));
+   PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+// y = (A q1(A))^T x = q1(A)^T A^T x
+static PetscErrorCode MatMultTranspose_PFLARECompositeOp(Mat mat, Vec x, Vec y)
+{
+   PFLARECompositeOp *op;
+   PetscFunctionBegin;
+   PetscCall(MatShellGetContext(mat, &op));
+   PetscCall(MatMultTranspose(op->A, x, op->work));
+   PetscCall(MatMultTranspose(op->inner, op->work, y));
+   PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+// y = q1(A) q2(B) x
+static PetscErrorCode MatMult_PFLARECompositeInv(Mat mat, Vec x, Vec y)
+{
+   PFLARECompositeInv *inv;
+   PetscFunctionBegin;
+   PetscCall(MatShellGetContext(mat, &inv));
+   PetscCall(MatMult(inv->outer, x, inv->work));
+   PetscCall(MatMult(inv->inner, inv->work, y));
+   PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+// y = (q1(A) q2(B))^T x = q2(B)^T q1(A)^T x
+static PetscErrorCode MatMultTranspose_PFLARECompositeInv(Mat mat, Vec x, Vec y)
+{
+   PFLARECompositeInv *inv;
+   PetscFunctionBegin;
+   PetscCall(MatShellGetContext(mat, &inv));
+   PetscCall(MatMultTranspose(inv->inner, x, inv->work));
+   PetscCall(MatMultTranspose(inv->outer, inv->work, y));
+   PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+// Destroys everything a composite setup built and leaves mat_inverse NULL
+// This is keyed on the pieces existing and not on the current inverse type, as the
+// type is changed after the reset in PCPFLAREINVSetType
+static PetscErrorCode PCPFLAREINVResetComposite_Private(PC_PFLAREINV *inv_data)
+{
+   PetscFunctionBegin;
+   if (inv_data->composite_inner || inv_data->composite_op || inv_data->composite_outer)
+   {
+      // mat_inverse is our own matshell, with a context reset_inverse_mat_c knows nothing about
+      if (inv_data->mat_inverse)
+      {
+         PFLARECompositeInv *inv;
+         PetscCall(MatShellGetContext(inv_data->mat_inverse, &inv));
+         PetscCall(VecDestroy(&inv->work));
+         PetscCall(PetscFree(inv));
+         PetscCall(MatDestroy(&inv_data->mat_inverse));
+      }
+      // The outer polynomial applies B, so it goes before B, and B applies the inner polynomial
+      if (inv_data->composite_outer) reset_inverse_mat_c(&(inv_data->composite_outer));
+      inv_data->composite_outer = NULL;
+      if (inv_data->composite_op)
+      {
+         PFLARECompositeOp *op;
+         PetscCall(MatShellGetContext(inv_data->composite_op, &op));
+         PetscCall(VecDestroy(&op->work));
+         PetscCall(PetscFree(op));
+         PetscCall(MatDestroy(&inv_data->composite_op));
+      }
+      if (inv_data->composite_inner) reset_inverse_mat_c(&(inv_data->composite_inner));
+      inv_data->composite_inner = NULL;
+   }
+   // Fortran-allocated, freed with free() like poly_coeffs
+   free(inv_data->composite_inner_coeffs);
+   free(inv_data->composite_outer_coeffs);
+   inv_data->composite_inner_coeffs = NULL;
+   inv_data->composite_outer_coeffs = NULL;
+   inv_data->composite_inner_rows = 0; inv_data->composite_inner_cols = 0;
+   inv_data->composite_outer_rows = 0; inv_data->composite_outer_cols = 0;
+   inv_data->composite_heldout = -1.0;
+   PetscFunctionReturn(PETSC_SUCCESS);
+}
 
 // ~~~~~~~~~~
 
@@ -122,6 +248,8 @@ static PetscErrorCode PCReset_PFLAREINV_c(PC pc)
    inv_data = (PC_PFLAREINV *)pc->data;    
    // The block work matrix's product references mat_inverse, so drop it first
    PetscCall(PCPFLAREINVResetBlockWork_Private(inv_data));
+   // A composite owns several matshells, and leaves mat_inverse NULL for the reset below
+   PetscCall(PCPFLAREINVResetComposite_Private(inv_data));
    reset_inverse_mat_c(&(inv_data->mat_inverse));
    // Free stored polynomial coefficients (Fortran-allocated or C-malloc'd, both freed with free())
    free(inv_data->poly_coeffs);
@@ -448,6 +576,128 @@ static PetscErrorCode PCPFLAREINVSetArnoldiBlockSize_PFLAREINV(PC pc, PetscInt b
 // ~~~~~~~~~~
 
 /*@
+  PCPFLAREINVSetCompositeOuterOrder - Sets the order of the outer polynomial of the `PFLAREINV_NEWTON_COMPOSITE` type of `PCPFLAREINV`
+
+  Logically Collective
+
+  Input Parameters:
++ pc          - the `PCPFLAREINV` preconditioner context
+- outer_order - the order of the outer polynomial
+
+  Options Database Key:
+. -pc_pflareinv_composite_outer_order outer_order - the order of the outer polynomial of the composite type; defaults to 4
+
+  Level: intermediate
+
+  Note:
+  The composite type builds a polynomial of the order set by `PCPFLAREINVSetPolyOrder()` for the operator, and then
+  a second polynomial of this order for the operator preconditioned by the first. The result is a polynomial in the
+  operator whose degree is the product of the two, built with only the sum of the two orders in Arnoldi steps. Both
+  orders are upper limits, as each polynomial chooses its degree adaptively.
+
+.seealso: [](ch_ksp), `PCPFLAREINV`, `PCPFLAREINVGetCompositeOuterOrder()`, `PCPFLAREINVSetPolyOrder()`, `PCPFLAREINVSetType()`, `PCPFLAREINVGetCompositeHeldOut()`
+@*/
+PetscErrorCode PCPFLAREINVSetCompositeOuterOrder(PC pc, PetscInt outer_order)
+{
+   PetscFunctionBegin;
+   PetscTryMethod(pc, "PCPFLAREINVSetCompositeOuterOrder_C", (PC, PetscInt), (pc, outer_order));
+   PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+static PetscErrorCode PCPFLAREINVSetCompositeOuterOrder_PFLAREINV(PC pc, PetscInt outer_order)
+{
+   PC_PFLAREINV *inv_data;
+
+   PetscFunctionBegin;
+   inv_data = (PC_PFLAREINV *)pc->data;
+   PetscCheck(outer_order >= 1, PetscObjectComm((PetscObject)pc), PETSC_ERR_ARG_OUTOFRANGE, "Composite outer order %" PetscInt_FMT " must be at least one", outer_order);
+   if (inv_data->composite_outer_order == (int)outer_order) PetscFunctionReturn(PETSC_SUCCESS);
+   PetscCall(PCReset_PFLAREINV_c(pc));
+   inv_data->composite_outer_order = (int)outer_order;
+   pc->setupcalled = PETSC_FALSE;
+   PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+// ~~~~~~~~~~
+
+/*@
+  PCPFLAREINVGetCompositeOuterOrder - Returns the order of the outer polynomial of the `PFLAREINV_NEWTON_COMPOSITE` type of `PCPFLAREINV`
+
+  Not Collective
+
+  Input Parameter:
+. pc - the `PCPFLAREINV` preconditioner context
+
+  Output Parameter:
+. outer_order - the order of the outer polynomial
+
+  Level: intermediate
+
+.seealso: [](ch_ksp), `PCPFLAREINV`, `PCPFLAREINVSetCompositeOuterOrder()`
+@*/
+PetscErrorCode PCPFLAREINVGetCompositeOuterOrder(PC pc, PetscInt *outer_order)
+{
+   PetscFunctionBegin;
+   PetscUseMethod(pc, "PCPFLAREINVGetCompositeOuterOrder_C", (PC, PetscInt *), (pc, outer_order));
+   PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+static PetscErrorCode PCPFLAREINVGetCompositeOuterOrder_PFLAREINV(PC pc, PetscInt *outer_order)
+{
+   PC_PFLAREINV *inv_data;
+
+   PetscFunctionBegin;
+   inv_data = (PC_PFLAREINV *)pc->data;
+   *outer_order = inv_data->composite_outer_order;
+   PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+// ~~~~~~~~~~
+
+/*@
+  PCPFLAREINVGetCompositeHeldOut - Returns the held-out residual of the `PFLAREINV_NEWTON_COMPOSITE` type of `PCPFLAREINV`
+
+  Not Collective
+
+  Input Parameter:
+. pc - the `PCPFLAREINV` preconditioner context
+
+  Output Parameter:
+. heldout - the norm of c - A M c over the norm of c, for a random vector c that was not used to build the inverse M
+
+  Level: intermediate
+
+  Notes:
+  This is computed once in every setup of the composite type, at the cost of one apply of the inverse. It
+  estimates the root mean square of the residual polynomial of the composite over the spectrum. A value that is
+  not well below one says the composite has failed on part of the spectrum, which can happen as the outer
+  polynomial cannot repair an eigenvalue the inner polynomial maps to zero. It is also a way to choose between
+  different pairs of orders, the smallest value being the best.
+
+  It is negative before the setup, and for any other inverse type.
+
+.seealso: [](ch_ksp), `PCPFLAREINV`, `PCPFLAREINVSetCompositeOuterOrder()`, `PCPFLAREINVSetType()`
+@*/
+PetscErrorCode PCPFLAREINVGetCompositeHeldOut(PC pc, PetscReal *heldout)
+{
+   PetscFunctionBegin;
+   PetscUseMethod(pc, "PCPFLAREINVGetCompositeHeldOut_C", (PC, PetscReal *), (pc, heldout));
+   PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+static PetscErrorCode PCPFLAREINVGetCompositeHeldOut_PFLAREINV(PC pc, PetscReal *heldout)
+{
+   PC_PFLAREINV *inv_data;
+
+   PetscFunctionBegin;
+   inv_data = (PC_PFLAREINV *)pc->data;
+   *heldout = inv_data->composite_heldout;
+   PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+// ~~~~~~~~~~
+
+/*@
   PCPFLAREINVSetSparsityOrder - Sets the sparsity order used when `PCPFLAREINV` assembles its approximate inverse
 
   Logically Collective
@@ -503,7 +753,7 @@ PetscErrorCode PCPFLAREINVSetSparsityOrder(PC pc, PetscInt inverse_sparsity_orde
 - inverse_type - the approximate inverse type, one of the `PCPFLAREINVType` values
 
   Options Database Key:
-. -pc_pflareinv_type (power|arnoldi|newton|newton_no_extra|newton_adaptive|neumann|sai|isai|wjacobi|jacobi|l1jacobi) - the approximate inverse type; defaults to arnoldi
+. -pc_pflareinv_type (power|arnoldi|newton|newton_no_extra|newton_adaptive|newton_composite|neumann|sai|isai|wjacobi|jacobi|l1jacobi) - the approximate inverse type; defaults to arnoldi
 
   Level: intermediate
 
@@ -676,6 +926,8 @@ static PetscErrorCode PCPFLAREINVSetPolyCoeffs_PFLAREINV(PC pc, PetscReal *coeff
 
    PetscFunctionBegin;
    inv_data = (PC_PFLAREINV *)pc->data;
+   // The composite has two sets of roots and always computes its own
+   PetscCheck(inv_data->inverse_type != PFLAREINV_NEWTON_COMPOSITE, PetscObjectComm((PetscObject)pc), PETSC_ERR_SUP, "PCPFLAREINVSetPolyCoeffs is not supported by the newton_composite type");
    PetscCheck(rows > 0 && cols > 0, PetscObjectComm((PetscObject)pc), PETSC_ERR_ARG_SIZ, "Coefficient array is %" PetscInt_FMT " x %" PetscInt_FMT ", sizes must be positive", rows, cols);
    // The Newton types read the real and imaginary parts of the roots from two columns, the
    // other polynomials their coefficients from one, so the wrong number of columns would
@@ -811,7 +1063,8 @@ static PetscErrorCode PCApplyTranspose_PFLAREINV_c(PC pc, Vec x, Vec y)
    // theirs may only have MATOP_MULT. Catch that here rather than letting it fail
    // several layers down with an error that mentions neither PFLARE nor which of
    // the shells in play is the problem.
-   if (inv_data->matrix_free) {
+   // The composite type is always matrix-free
+   if (inv_data->matrix_free || inv_data->inverse_type == PFLAREINV_NEWTON_COMPOSITE) {
       PetscBool has_transpose;
       PetscCall(MatHasOperation(pc->pmat, MATOP_MULT_TRANSPOSE, &has_transpose));
       PetscCheck(has_transpose, PetscObjectComm((PetscObject)pc), PETSC_ERR_SUP, \
@@ -835,7 +1088,8 @@ static PetscErrorCode PCMatApply_PFLAREINV_c(PC pc, Mat X, Mat Y)
    PetscFunctionBegin;
    inv_data = (PC_PFLAREINV *)pc->data;
 
-   if (inv_data->matrix_free) {
+   // The composite type is always matrix-free, and has no block kernel so is applied column by column
+   if (inv_data->matrix_free || inv_data->inverse_type == PFLAREINV_NEWTON_COMPOSITE) {
       // mat_inverse is a MatShell with only MATOP_MULT and MATOP_MULT_TRANSPOSE
       // registered, so MatMatMult on it
       // would fail. The polynomial matshells can however be applied blockwise by
@@ -958,6 +1212,9 @@ static PetscErrorCode PCDestroy_PFLAREINV_c(PC pc)
    PetscCall(PetscObjectComposeFunction((PetscObject)pc, "PCPFLAREINVGetReusePolyCoeffs_C", NULL));
    PetscCall(PetscObjectComposeFunction((PetscObject)pc, "PCPFLAREINVSetReusePolyCoeffs_C", NULL));
    PetscCall(PetscObjectComposeFunction((PetscObject)pc, "PCPFLAREINVGetInverseMat_C", NULL));
+   PetscCall(PetscObjectComposeFunction((PetscObject)pc, "PCPFLAREINVSetCompositeOuterOrder_C", NULL));
+   PetscCall(PetscObjectComposeFunction((PetscObject)pc, "PCPFLAREINVGetCompositeOuterOrder_C", NULL));
+   PetscCall(PetscObjectComposeFunction((PetscObject)pc, "PCPFLAREINVGetCompositeHeldOut_C", NULL));
    PetscFunctionReturn(PETSC_SUCCESS);
 }
 
@@ -967,7 +1224,7 @@ static PetscErrorCode PCSetFromOptions_PFLAREINV_c(PC pc, PetscOptionItems Petsc
 {
    PetscBool    flg, matrix_free;
    PCPFLAREINVType deflt, type;
-   PetscInt poly_order, inverse_sparsity_order, arnoldi_block_size;
+   PetscInt poly_order, inverse_sparsity_order, arnoldi_block_size, composite_outer_order;
    PC_PFLAREINV *inv_data;
 
    PetscFunctionBegin;
@@ -976,7 +1233,7 @@ static PetscErrorCode PCSetFromOptions_PFLAREINV_c(PC pc, PetscOptionItems Petsc
 
    PetscCall(PCPFLAREINVGetType(pc, &deflt));
    PetscOptionsHeadBegin(PetscOptionsObject, "PCPFLAREINV options");
-   const char *const PCPFLAREINVTypes[] = {"POWER", "ARNOLDI", "NEWTON", "NEWTON_NO_EXTRA", "NEUMANN", "SAI", "ISAI", "WJACOBI", "JACOBI", "L1JACOBI", "NEWTON_ADAPTIVE", "PCPFLAREINVType", "PFLAREINV_", NULL};
+   const char *const PCPFLAREINVTypes[] = {"POWER", "ARNOLDI", "NEWTON", "NEWTON_NO_EXTRA", "NEUMANN", "SAI", "ISAI", "WJACOBI", "JACOBI", "L1JACOBI", "NEWTON_ADAPTIVE", "NEWTON_COMPOSITE", "PCPFLAREINVType", "PFLAREINV_", NULL};
    PetscCall(PetscOptionsEnum("-pc_pflareinv_type", "Inverse type", "PCPFLAREINVSetType", PCPFLAREINVTypes, (PetscEnum)deflt, (PetscEnum *)&type, &flg));
    if (flg) PetscCall(PCPFLAREINVSetType(pc, type));
    // Go through the setter so a changed value resets the PC
@@ -989,7 +1246,115 @@ static PetscErrorCode PCSetFromOptions_PFLAREINV_c(PC pc, PetscOptionItems Petsc
    if (flg) PetscCall(PCPFLAREINVSetSparsityOrder(pc, inverse_sparsity_order));
    PetscCall(PetscOptionsInt("-pc_pflareinv_arnoldi_block_size", "Block size of the s-step Arnoldi for the Newton basis types", "PCPFLAREINVSetArnoldiBlockSize", inv_data->arnoldi_block_size, &arnoldi_block_size, &flg));
    if (flg) PetscCall(PCPFLAREINVSetArnoldiBlockSize(pc, arnoldi_block_size));
+   PetscCall(PetscOptionsInt("-pc_pflareinv_composite_outer_order", "Order of the outer polynomial of the composite type", "PCPFLAREINVSetCompositeOuterOrder", inv_data->composite_outer_order, &composite_outer_order, &flg));
+   if (flg) PetscCall(PCPFLAREINVSetCompositeOuterOrder(pc, composite_outer_order));
    PetscOptionsHeadEnd();
+   PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+// ~~~~~~~~~~
+
+// Sets up the two-level composite polynomial M = q1(A) q2(B), B = A q1(A)
+// Both polynomials are built by the routine that builds the newton_adaptive type, the second
+// one on a matshell for B, so each is an ordinary adaptive Newton polynomial of its own operator
+// Every setup starts again: nothing is reused, as the outer polynomial depends on the inner one
+static PetscErrorCode PCSetUp_PFLAREINV_Composite_Private(PC pc)
+{
+   PC_PFLAREINV       *inv_data;
+   MPI_Comm            comm;
+   Mat                 A = pc->pmat;
+   PFLARECompositeOp  *op;
+   PFLARECompositeInv *inv;
+   PetscInt            local_rows, local_cols, global_rows, global_cols;
+   VecType             vtype;
+   Vec                 c, t, u;
+   PetscRandom         rnd;
+   PetscReal           norm_c, norm_r;
+
+   PetscFunctionBegin;
+   inv_data = (PC_PFLAREINV *)pc->data;
+   comm     = PetscObjectComm((PetscObject)pc);
+   PetscCheck(inv_data->poly_order >= 1, comm, PETSC_ERR_ARG_OUTOFRANGE, "The newton_composite type needs a polynomial order of at least one");
+
+   PetscCall(PCPFLAREINVResetBlockWork_Private(inv_data));
+   PetscCall(PCPFLAREINVResetComposite_Private(inv_data));
+
+   PetscCall(MatGetLocalSize(A, &local_rows, &local_cols));
+   PetscCall(MatGetSize(A, &global_rows, &global_cols));
+   PetscCall(MatGetVecType(A, &vtype));
+
+   // ~~~~~~~
+   // The inner polynomial q1, for A
+   // ~~~~~~~
+   calculate_and_build_approximate_inverse_c(&A, \
+         PFLAREINV_NEWTON_ADAPTIVE, \
+         inv_data->poly_order, inv_data->inverse_sparsity_order, \
+         1, 0, 0, inv_data->arnoldi_block_size, \
+         &inv_data->composite_inner_coeffs, &inv_data->composite_inner_rows, &inv_data->composite_inner_cols, \
+         &(inv_data->composite_inner));
+
+   // ~~~~~~~
+   // The preconditioned operator B = A q1(A)
+   // ~~~~~~~
+   PetscCall(PetscNew(&op));
+   op->A     = A;
+   op->inner = inv_data->composite_inner;
+   PetscCall(MatCreateVecs(A, &op->work, NULL));
+   PetscCall(MatCreateShell(comm, local_rows, local_cols, global_rows, global_cols, op, &inv_data->composite_op));
+   PetscCall(MatShellSetOperation(inv_data->composite_op, MATOP_MULT, (PetscErrorCodeFn *)MatMult_PFLARECompositeOp));
+   PetscCall(MatShellSetOperation(inv_data->composite_op, MATOP_MULT_TRANSPOSE, (PetscErrorCodeFn *)MatMultTranspose_PFLARECompositeOp));
+   // The shell doesn't know about gpus, so tell it the type of vector to create
+   PetscCall(MatShellSetVecType(inv_data->composite_op, vtype));
+   PetscCall(MatAssemblyBegin(inv_data->composite_op, MAT_FINAL_ASSEMBLY));
+   PetscCall(MatAssemblyEnd(inv_data->composite_op, MAT_FINAL_ASSEMBLY));
+
+   // ~~~~~~~
+   // The outer polynomial q2, for B
+   // ~~~~~~~
+   calculate_and_build_approximate_inverse_c(&(inv_data->composite_op), \
+         PFLAREINV_NEWTON_ADAPTIVE, \
+         inv_data->composite_outer_order, inv_data->inverse_sparsity_order, \
+         1, 0, 0, inv_data->arnoldi_block_size, \
+         &inv_data->composite_outer_coeffs, &inv_data->composite_outer_rows, &inv_data->composite_outer_cols, \
+         &(inv_data->composite_outer));
+
+   // ~~~~~~~
+   // The inverse M = q1(A) q2(B)
+   // ~~~~~~~
+   PetscCall(PetscNew(&inv));
+   inv->inner = inv_data->composite_inner;
+   inv->outer = inv_data->composite_outer;
+   PetscCall(MatCreateVecs(A, &inv->work, NULL));
+   PetscCall(MatCreateShell(comm, local_rows, local_cols, global_rows, global_cols, inv, &inv_data->mat_inverse));
+   PetscCall(MatShellSetOperation(inv_data->mat_inverse, MATOP_MULT, (PetscErrorCodeFn *)MatMult_PFLARECompositeInv));
+   PetscCall(MatShellSetOperation(inv_data->mat_inverse, MATOP_MULT_TRANSPOSE, (PetscErrorCodeFn *)MatMultTranspose_PFLARECompositeInv));
+   PetscCall(MatShellSetVecType(inv_data->mat_inverse, vtype));
+   PetscCall(MatAssemblyBegin(inv_data->mat_inverse, MAT_FINAL_ASSEMBLY));
+   PetscCall(MatAssemblyEnd(inv_data->mat_inverse, MAT_FINAL_ASSEMBLY));
+
+   // ~~~~~~~
+   // The held-out residual ||c - A M c|| / ||c||
+   // c comes from a PetscRandom, so it is independent of the vectors the two polynomials
+   // were built from (which come from our own generator)
+   // ~~~~~~~
+   PetscCall(MatCreateVecs(A, &c, &u));
+   PetscCall(VecDuplicate(c, &t));
+   PetscCall(PetscRandomCreate(comm, &rnd));
+   PetscCall(PetscRandomSetSeed(rnd, 20261128));
+   PetscCall(PetscRandomSeed(rnd));
+   PetscCall(PetscRandomSetInterval(rnd, -1.0, 1.0));
+   PetscCall(VecSetRandom(c, rnd));
+   PetscCall(PetscRandomDestroy(&rnd));
+   PetscCall(MatMult(inv_data->mat_inverse, c, t));
+   PetscCall(MatMult(A, t, u));
+   PetscCall(VecAYPX(u, -1.0, c));
+   PetscCall(VecNorm(c, NORM_2, &norm_c));
+   PetscCall(VecNorm(u, NORM_2, &norm_r));
+   inv_data->composite_heldout = norm_c > 0.0 ? norm_r / norm_c : 0.0;
+   PetscCall(VecDestroy(&c));
+   PetscCall(VecDestroy(&t));
+   PetscCall(VecDestroy(&u));
+   PetscCall(PetscInfo(pc, "composite held-out residual %g\n", (double)inv_data->composite_heldout));
    PetscFunctionReturn(PETSC_SUCCESS);
 }
 
@@ -1033,6 +1398,15 @@ static PetscErrorCode PCSetUp_PFLAREINV_c(PC pc)
    // and undo that before returning
    PetscBool no_inodes_pushed;
    PetscCall(PFLARENoInodesBegin_c(pc->pmat, &no_inodes_pushed));
+
+   // The two-level composite has its own setup, which always starts again
+   if (type == PFLAREINV_NEWTON_COMPOSITE)
+   {
+      PetscErrorCode composite_err = PCSetUp_PFLAREINV_Composite_Private(pc);
+      PetscCall(PFLARENoInodesEnd_c(no_inodes_pushed));
+      PetscCall(composite_err);
+      PetscFunctionReturn(PETSC_SUCCESS);
+   }
 
    // If we haven't setup yet
    if (pc->setupcalled == 0)
@@ -1174,6 +1548,21 @@ static PetscErrorCode PCView_PFLAREINV_c(PC pc, PetscViewer viewer)
          PetscCall(PetscViewerASCIIPrintf(viewer, "  GMRES polynomial, newton basis with adaptive degree and extra roots, order %i \n", inv_data->poly_order));
          if (inv_data->arnoldi_block_size > 0) PetscCall(PetscViewerASCIIPrintf(viewer, "  s-step Arnoldi, block size %i \n", inv_data->arnoldi_block_size));
       }
+      else if (type == PFLAREINV_NEWTON_COMPOSITE)
+      {
+         PetscCall(PetscViewerASCIIPrintf(viewer, "  Two-level composite GMRES polynomial, newton basis with adaptive degree and extra roots \n"));
+         PetscCall(PetscViewerASCIIPrintf(viewer, "  inner order %i, outer order %i \n", inv_data->poly_order, inv_data->composite_outer_order));
+         if (inv_data->arnoldi_block_size > 0) PetscCall(PetscViewerASCIIPrintf(viewer, "  s-step Arnoldi, block size %i \n", inv_data->arnoldi_block_size));
+         if (inv_data->composite_inner_coeffs)
+         {
+            PetscCall(PetscViewerASCIIPrintf(viewer, "    inner polynomial: \n"));
+            PetscCall(PFLAREViewNewtonRoots_Private(viewer, "      ", inv_data->composite_inner_coeffs, inv_data->composite_inner_rows, inv_data->composite_inner_cols));
+            PetscCall(PetscViewerASCIIPrintf(viewer, "    outer polynomial: \n"));
+            PetscCall(PFLAREViewNewtonRoots_Private(viewer, "      ", inv_data->composite_outer_coeffs, inv_data->composite_outer_rows, inv_data->composite_outer_cols));
+            PetscCall(PetscViewerASCIIPrintf(viewer, "    held-out residual %g \n", (double)inv_data->composite_heldout));
+         }
+         PetscCall(PetscViewerASCIIPrintf(viewer, "  matrix-free inverse \n"));
+      }
       else if (type == PFLAREINV_SAI)
       {
          PetscCall(PetscViewerASCIIPrintf(viewer, "  SAI \n"));
@@ -1202,7 +1591,7 @@ static PetscErrorCode PCView_PFLAREINV_c(PC pc, PetscViewer viewer)
       {
          PetscCall(PFLAREViewNewtonRoots_Private(viewer, "    ", inv_data->poly_coeffs, inv_data->poly_coeffs_rows, inv_data->poly_coeffs_cols));
       }
-      if (type != PFLAREINV_WJACOBI && type != PFLAREINV_JACOBI && type != PFLAREINV_L1JACOBI)
+      if (type != PFLAREINV_WJACOBI && type != PFLAREINV_JACOBI && type != PFLAREINV_L1JACOBI && type != PFLAREINV_NEWTON_COMPOSITE)
       {
          // If matrix-free or not
          if (inv_data->matrix_free)
@@ -1227,7 +1616,7 @@ static PetscErrorCode PCView_PFLAREINV_c(PC pc, PetscViewer viewer)
   approximate inverses, weighted Jacobi), applied assembled or matrix-free
 
   Options Database Keys:
-+ -pc_pflareinv_type        (power|arnoldi|newton|newton_no_extra|newton_adaptive|neumann|sai|isai|wjacobi|jacobi|l1jacobi) - approximate inverse type; defaults to arnoldi
++ -pc_pflareinv_type        (power|arnoldi|newton|newton_no_extra|newton_adaptive|newton_composite|neumann|sai|isai|wjacobi|jacobi|l1jacobi) - approximate inverse type; defaults to arnoldi
 . -pc_pflareinv_poly_order  poly_order - polynomial order if using a polynomial inverse type; defaults to 6
 . -pc_pflareinv_arnoldi_block_size block_size - block size of the s-step Arnoldi for the Newton basis types; defaults to 0
 - -pc_pflareinv_matrix_free (true|false) - apply matrix-free instead of assembling the inverse; defaults to false
@@ -1306,6 +1695,18 @@ PETSC_EXTERN PetscErrorCode PCCreate_PFLAREINV(PC pc)
    inv_data->block_work_inverse          = NULL;
    inv_data->block_work_inverse_nz_state = 0;
    inv_data->block_work_lda              = -1;
+   // The two-level composite
+   inv_data->composite_outer_order  = 4;
+   inv_data->composite_inner        = NULL;
+   inv_data->composite_op           = NULL;
+   inv_data->composite_outer        = NULL;
+   inv_data->composite_inner_coeffs = NULL;
+   inv_data->composite_outer_coeffs = NULL;
+   inv_data->composite_inner_rows   = 0;
+   inv_data->composite_inner_cols   = 0;
+   inv_data->composite_outer_rows   = 0;
+   inv_data->composite_outer_cols   = 0;
+   inv_data->composite_heldout      = -1.0;
 
    // Set the method functions
    pc->ops->apply               = PCApply_PFLAREINV_c;
@@ -1334,6 +1735,9 @@ PETSC_EXTERN PetscErrorCode PCCreate_PFLAREINV(PC pc)
    PetscCall(PetscObjectComposeFunction((PetscObject)pc, "PCPFLAREINVGetReusePolyCoeffs_C", PCPFLAREINVGetReusePolyCoeffs_PFLAREINV));
    PetscCall(PetscObjectComposeFunction((PetscObject)pc, "PCPFLAREINVSetReusePolyCoeffs_C", PCPFLAREINVSetReusePolyCoeffs_PFLAREINV));
    PetscCall(PetscObjectComposeFunction((PetscObject)pc, "PCPFLAREINVGetInverseMat_C", PCPFLAREINVGetInverseMat_PFLAREINV));
+   PetscCall(PetscObjectComposeFunction((PetscObject)pc, "PCPFLAREINVSetCompositeOuterOrder_C", PCPFLAREINVSetCompositeOuterOrder_PFLAREINV));
+   PetscCall(PetscObjectComposeFunction((PetscObject)pc, "PCPFLAREINVGetCompositeOuterOrder_C", PCPFLAREINVGetCompositeOuterOrder_PFLAREINV));
+   PetscCall(PetscObjectComposeFunction((PetscObject)pc, "PCPFLAREINVGetCompositeHeldOut_C", PCPFLAREINVGetCompositeHeldOut_PFLAREINV));
 
    PetscFunctionReturn(PETSC_SUCCESS);
 }

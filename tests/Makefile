@@ -245,6 +245,12 @@ run_tests_load_serial:
 	./ex6 -b_in_f 0 -f data/diag7_small500 -pc_type pflareinv -pc_pflareinv_type newton_adaptive -pc_pflareinv_poly_order 60 -pc_pflareinv_matrix_free -ksp_norm_type unpreconditioned -ksp_max_it 4
 	@echo "Test adaptive Newton GMRES polynomials order 80 matrix-free on the badly scaled market matrix problem bcsstk19"
 	./ex6 -b_in_f 0 -f data/bcsstk19 -pc_type pflareinv -pc_pflareinv_type newton_adaptive -pc_pflareinv_poly_order 80 -pc_pflareinv_matrix_free -ksp_norm_type unpreconditioned -ksp_max_it 12
+	@echo "Test two-level composite Newton GMRES polynomials, orders 35 and 3, in market matrix problem 1138"
+	./ex6 -b_in_f 0 -f data/1138_bus -pc_type pflareinv -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 35 -pc_pflareinv_composite_outer_order 3 -ksp_norm_type unpreconditioned -ksp_max_it 5
+	@echo "Test two-level composite Newton GMRES polynomials, orders 35 and 3, with an s-step Arnoldi in market matrix problem 1138"
+	./ex6 -b_in_f 0 -f data/1138_bus -pc_type pflareinv -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 35 -pc_pflareinv_composite_outer_order 3 -pc_pflareinv_arnoldi_block_size 6 -ksp_norm_type unpreconditioned -ksp_max_it 5
+	@echo "Test two-level composite Newton GMRES polynomials, orders 7 and 8, on a diagonal matrix with small isolated eigenvalues"
+	./ex6 -b_in_f 0 -f data/diag7_small500 -pc_type pflareinv -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 7 -pc_pflareinv_composite_outer_order 8 -ksp_norm_type unpreconditioned -ksp_max_it 3
 	@echo "Test power basis GMRES polynomials order 10 matrix-free on the badly scaled market matrix problem bcsstk19"
 	./ex6 -b_in_f 0 -f data/bcsstk19 -pc_type pflareinv -pc_pflareinv_type power -pc_pflareinv_poly_order 10 -pc_pflareinv_matrix_free -ksp_norm_type unpreconditioned -ksp_max_it 30
 	@echo "Test power basis GMRES polynomials order 10 with fixed sparsity on the badly scaled market matrix problem bcsstk19"
@@ -270,6 +276,8 @@ else
 #
 	@echo "Test power basis GMRES polynomials order 10 matrix-free on the badly scaled market matrix problem bcsstk19 in parallel"
 	$(MPIEXEC) -n 2 ./ex6 -b_in_f 0 -f data/bcsstk19 -mat_partitioning_type current -pc_type pflareinv -pc_pflareinv_type power -pc_pflareinv_poly_order 10 -pc_pflareinv_matrix_free -ksp_norm_type unpreconditioned -ksp_max_it 25
+	@echo "Test two-level composite Newton GMRES polynomials, orders 35 and 3, in market matrix problem 1138 in parallel"
+	$(MPIEXEC) -n 2 ./ex6 -b_in_f 0 -f data/1138_bus -mat_partitioning_type current -pc_type pflareinv -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 35 -pc_pflareinv_composite_outer_order 3 -ksp_norm_type unpreconditioned -ksp_max_it 5
 #
 	@echo "Test two concurrent AIRG solves in parallel"
 	$(MPIEXEC) -n 2 ./ex6_two_airg -f data/mat_stream_2364 -air1_mg_coarse_ksp_type richardson -air1_mg_coarse_ksp_max_it 3 \
@@ -785,6 +793,8 @@ run_tests_no_load_short_serial:
 	 -pc_pflareinv_poly_order 10
 	@echo "Test multiple RHS block solve with a matrix-free Neumann PCPFLAREINV"
 	./adv_1d_multi_rhs -n 1000 -nrhs 5 -pc_pflareinv_matrix_free -pc_pflareinv_type neumann
+	@echo "Test multiple RHS block solve with a two-level composite Newton PCPFLAREINV"
+	./adv_1d_multi_rhs -n 1000 -nrhs 5 -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 7 -pc_pflareinv_composite_outer_order 5
 	@echo "Test multiple RHS block solve with PCAIR via PCMatApply"
 	./adv_1d_multi_rhs -n 1000 -nrhs 5 -pc_type air
 	@echo "Test multiple RHS block solve with a matrix-free PCAIR"
@@ -873,6 +883,10 @@ run_tests_no_load_short_serial:
 	$(SKIP_SINGLE) ./pflareinv_apply_transpose
 	@echo "Test PCApplyTranspose with an assembled Arnoldi PCPFLAREINV"
 	./pflareinv_apply_transpose -pc_pflareinv_type arnoldi
+	@echo "Test PCApplyTranspose with a two-level composite Newton PCPFLAREINV, with a rebuild"
+	./pflareinv_apply_transpose -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 7 -pc_pflareinv_composite_outer_order 5 -rebuild
+	@echo "Test a transposed solve with a two-level composite Newton PCPFLAREINV"
+	./pflareinv_apply_transpose -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 7 -pc_pflareinv_composite_outer_order 5 -transpose_solve
 	@echo "Test PCApplyTranspose with an assembled Newton PCPFLAREINV"
 	./pflareinv_apply_transpose -pc_pflareinv_type newton
 	@echo "Test PCApplyTranspose with an assembled Neumann PCPFLAREINV"

@@ -13,6 +13,7 @@ PCPFLAREINV contains methods for computing approximate inverses, most of which c
    | newton  |  PFLAREINV_NEWTON  | GMRES polynomial, applied as a Newton polynomial, with roots computed with an Arnoldi method and with extra roots added for stability  | Yes |
    | newton_no_extra  |  PFLAREINV_NEWTON_NO_EXTRA  | GMRES polynomial, applied as a Newton polynomial, with roots computed with an Arnoldi method and with no extra roots added   | Yes |
    | newton_adaptive  |  PFLAREINV_NEWTON_ADAPTIVE  | GMRES polynomial, applied as a Newton polynomial, with roots computed with an Arnoldi method and with the degree and the extra roots chosen adaptively   | Yes |
+   | newton_composite  |  PFLAREINV_NEWTON_COMPOSITE  | Two-level composite of GMRES polynomials: an adaptive Newton polynomial of order ``-pc_pflareinv_poly_order`` for the matrix, then a second of order ``-pc_pflareinv_composite_outer_order`` for the matrix preconditioned by the first. The degree in the matrix is the product of the two orders, built with only their sum in Arnoldi steps. PCPFLAREINV only, always applied matrix-free   | Yes |
    | neumann  |  PFLAREINV_NEUMANN  | Neumann polynomial  | Yes |
    | sai  |  PFLAREINV_SAI  | Sparse approximate inverse  | No |
    | isai  |  PFLAREINV_ISAI  | Incomplete sparse approximate inverse (equivalent to a one-level RAS)  | Yes |
