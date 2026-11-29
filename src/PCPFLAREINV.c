@@ -101,7 +101,7 @@ typedef struct {
    // The two-level composite polynomial (PFLAREINV_NEWTON_COMPOSITE)
    // The inverse is M = q1(A) q2(B) with B = A q1(A): q1 is a polynomial of order poly_order built
    // for A and q2 one of order composite_outer_order built for the preconditioned operator B
-   // Its residual polynomial is p2(1 - p1(z)), of degree poly_order * composite_outer_order in A
+   // Its residual polynomial is p2(1 - p1(z)), of degree (poly_order + 1) * (composite_outer_order + 1) in A
    // ~~~~~~~~~~
    // The order of the outer polynomial q2
    // The roots of both polynomials are in poly_coeffs, which then has four columns: the real and
@@ -477,7 +477,7 @@ static PetscErrorCode PCPFLAREINVSetArnoldiBlockSize_PFLAREINV(PC pc, PetscInt b
   Note:
   The composite type builds a polynomial of the order set by `PCPFLAREINVSetPolyOrder()` for the operator, and then
   a second polynomial of this order for the operator preconditioned by the first. The result is a polynomial in the
-  operator whose degree is the product of the two, built with only the sum of the two orders in Arnoldi steps. Both
+  operator of degree (poly_order + 1)(outer_order + 1) - 1, built with only the sum of the two orders in Arnoldi steps. Both
   orders are upper limits, as each polynomial chooses its degree adaptively.
 
 .seealso: [](ch_ksp), `PCPFLAREINV`, `PCPFLAREINVGetCompositeOuterOrder()`, `PCPFLAREINVSetPolyOrder()`, `PCPFLAREINVSetType()`
@@ -664,12 +664,17 @@ PetscErrorCode PCPFLAREINVSetMatrixFree(PC pc, PetscBool flg)
 static PetscErrorCode PCPFLAREINVSetMatrixFree_PFLAREINV(PC pc, PetscBool flg)
 {
    PC_PFLAREINV *inv_data;
-   PetscBool old_flag;
 
    PetscFunctionBegin;
    inv_data = (PC_PFLAREINV *)pc->data;
-   PetscCall(PCPFLAREINVGetMatrixFree(pc, &old_flag));
-   if (old_flag == flg) PetscFunctionReturn(PETSC_SUCCESS);
+   // Compare with the stored flag and not PCPFLAREINVGetMatrixFree, which is always
+   // true for the composite type whatever has been set
+   if (inv_data->matrix_free == flg) PetscFunctionReturn(PETSC_SUCCESS);
+   // The composite type is applied matrix-free whatever the flag, so nothing built changes
+   if (inv_data->inverse_type == PFLAREINV_NEWTON_COMPOSITE) {
+      inv_data->matrix_free = flg;
+      PetscFunctionReturn(PETSC_SUCCESS);
+   }
    PetscCall(PCReset_PFLAREINV_c(pc));   
    inv_data->matrix_free = flg;
    pc->setupcalled = PETSC_FALSE;

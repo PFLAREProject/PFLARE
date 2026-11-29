@@ -715,12 +715,15 @@ static PetscErrorCode MatProductNumeric_PFLARECompositeOp_Dense(Mat mat, Mat X, 
          host_dense = (PetscBool)(lda_aw == lda_c);
       }
       if (host_dense) {
-         PetscScalar *c_array;
+         PetscScalar   *c_array;
+         PetscErrorCode numeric_ierr;
          PetscCall(MatDenseGetArrayWrite(C, &c_array));
          PetscCall(MatDensePlaceArray(op->AW, c_array));
-         PetscCall(MatProductNumeric(op->AW));
+         // AW must get its own storage back even if the product fails
+         numeric_ierr = MatProductNumeric(op->AW);
          PetscCall(MatDenseResetArray(op->AW));
          PetscCall(MatDenseRestoreArrayWrite(C, &c_array));
+         PetscCall(numeric_ierr);
       } else {
          PetscCall(MatProductNumeric(op->AW));
          PetscCall(MatCopy(op->AW, C, SAME_NONZERO_PATTERN));

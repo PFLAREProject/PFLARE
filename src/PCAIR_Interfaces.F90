@@ -2945,6 +2945,14 @@ module pcair_interfaces
          return
       end if
 
+      ! Nothing to do if this is what is stored, which includes being told to
+      ! follow the F point value when we already do
+      call PCAIRGetOptions(pc, options)
+      if (options%c_composite_outer_order == int(outer_order)) then
+         ierr = 0
+         return
+      end if
+
       call PCAIRGetCCompositeOuterOrder(pc, old_int, ierr)
       if (old_int == outer_order) then
          ! Still record the value as explicitly set, so it no longer

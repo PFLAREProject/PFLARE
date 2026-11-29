@@ -1294,6 +1294,8 @@ module gmres_poly_apply
       type(tMat) :: kernel_x, temp_mat
       type(tVec) :: kernel_recip, temp_vec
       type(tMat) :: composite_inner, composite_outer, composite_temp
+      type(tVec) :: col_x, col_y
+      PetscInt :: global_rows, global_cols, i_loc
 
       ! ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -1315,6 +1317,20 @@ module gmres_poly_apply
          call shell_poly_block_apply(composite_outer, x_mat, composite_temp, block_applied)
          if (.NOT. block_applied) return
          call shell_poly_block_apply(composite_inner, composite_temp, y_mat, block_applied)
+         ! If the inner polynomial can't be applied blockwise (eg the matrix has no product
+         ! with this block), apply it column by column, rather than have the caller
+         ! throw away the outer apply we have just done
+         if (.NOT. block_applied) then
+            call MatGetSize(x_mat, global_rows, global_cols, ierr)
+            do i_loc = 0, global_cols-1
+               call MatDenseGetColumnVecRead(composite_temp, i_loc, col_x, ierr)
+               call MatDenseGetColumnVecWrite(y_mat, i_loc, col_y, ierr)
+               call MatMult(composite_inner, col_x, col_y, ierr)
+               call MatDenseRestoreColumnVecWrite(y_mat, i_loc, col_y, ierr)
+               call MatDenseRestoreColumnVecRead(composite_temp, i_loc, col_x, ierr)
+            end do
+            block_applied = .TRUE.
+         end if
          return
       end if
 

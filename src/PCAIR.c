@@ -264,6 +264,8 @@ static PetscErrorCode PCSetUp_AIR_c(PC pc)
    PCAIRZType z_type;
    CFSplittingType cf_splitting_type;
    char smooth_type[PETSC_MAX_PATH_LEN];
+   PetscBool full_smoothing;
+   PetscInt improve_z_its, improve_w_its;
    PetscBool mf_polys, diag_scale, coarsest_mf_polys, coarsest_diag_scale;
 
    // The two-level composite polynomial can only be applied matrix-free, so it can be the
@@ -274,7 +276,8 @@ static PetscErrorCode PCSetUp_AIR_c(PC pc)
    PetscCall(PCAIRGetCoarsestInverseType(pc, &coarsest_type));
    // The C point inverse is only built if there is C point smoothing
    PetscCall(PCAIRGetSmoothType(pc, smooth_type));
-   if (!strchr(smooth_type, 'c') && !strchr(smooth_type, 'C')) c_type = f_type;
+   PetscCall(PCAIRGetFullSmoothingUpAndDown(pc, &full_smoothing));
+   if (full_smoothing || (!strchr(smooth_type, 'c') && !strchr(smooth_type, 'C'))) c_type = f_type;
    if (f_type == PFLAREINV_NEWTON_COMPOSITE || c_type == PFLAREINV_NEWTON_COMPOSITE) {
       PetscCall(PCAIRGetMatrixFreePolys(pc, &mf_polys));
       PetscCall(PCAIRGetDiagScalePolys(pc, &diag_scale));
@@ -285,6 +288,10 @@ static PetscErrorCode PCSetUp_AIR_c(PC pc)
       // The compatible relaxation CF splitting relaxes with an assembled F point inverse
       PetscCall(PCAIRGetCFSplittingType(pc, &cf_splitting_type));
       PetscCheck(cf_splitting_type != CF_CR, PetscObjectComm((PetscObject)pc), PETSC_ERR_SUP, "The newton_composite inverse type cannot be assembled, so it cannot be the F point inverse type with the compatible relaxation CF splitting - use a different -pc_air_cf_splitting_type or a different -pc_air_inverse_type");
+      // Improving Z or W multiplies by an assembled F point inverse
+      PetscCall(PCAIRGetImproveZIts(pc, &improve_z_its));
+      PetscCall(PCAIRGetImproveWIts(pc, &improve_w_its));
+      PetscCheck(improve_z_its == 0 && improve_w_its == 0, PetscObjectComm((PetscObject)pc), PETSC_ERR_SUP, "The newton_composite inverse type cannot be assembled, so it cannot be the F point inverse type with -pc_air_improve_z_its or -pc_air_improve_w_its");
       PetscCall(PCAIRGetZType(pc, &z_type));
       PetscCheck(z_type != AIR_Z_PRODUCT, PetscObjectComm((PetscObject)pc), PETSC_ERR_SUP, "The newton_composite inverse type cannot be assembled to build the grid-transfer operators, so it cannot be the F point inverse type with a z_type of product - use it as the coarse grid solver or the C point smoother, or use a z_type of lair or lair_sai");
    }
@@ -2684,7 +2691,7 @@ PETSC_EXTERN PetscErrorCode PCAIRSetArnoldiBlockSize(PC pc, PetscInt input_int)
   Note:
   Only affects the `newton_composite` inverse type, which builds an adaptive Newton polynomial of the order set by
   `PCAIRSetPolyOrder()` for the operator, and then a second one of this order for the operator preconditioned by the first.
-  The polynomial applied has a degree that is the product of the two, having built Krylov bases of only those two sizes.
+  The polynomial applied has degree (poly_order + 1)(outer_order + 1) - 1, having built Krylov bases of only those two sizes.
   The `newton_composite` type can only be applied matrix-free, see `PCAIRSetMatrixFreePolys()`.
 
 .seealso: [](ch_ksp), `PCAIR`, `PCAIRGetCompositeOuterOrder()`, `PCAIRSetPolyOrder()`, `PCAIRSetInverseType()`, `PCAIRSetCCompositeOuterOrder()`, `PCAIRSetCoarsestCompositeOuterOrder()`
@@ -2800,7 +2807,7 @@ PETSC_EXTERN PetscErrorCode PCAIRSetCArnoldiBlockSize(PC pc, PetscInt input_int)
   Note:
   Only affects the `newton_composite` inverse type, which builds an adaptive Newton polynomial of the order set by
   `PCAIRSetCPolyOrder()` for the operator, and then a second one of this order for the operator preconditioned by the first.
-  The polynomial applied has a degree that is the product of the two, having built Krylov bases of only those two sizes.
+  The polynomial applied has degree (poly_order + 1)(outer_order + 1) - 1, having built Krylov bases of only those two sizes.
   The `newton_composite` type can only be applied matrix-free, see `PCAIRSetMatrixFreePolys()`.
   If left unset it follows the F-point value (see `PCAIRSetCompositeOuterOrder()`).
 
@@ -2948,7 +2955,7 @@ PETSC_EXTERN PetscErrorCode PCAIRSetCoarsestArnoldiBlockSize(PC pc, PetscInt inp
   Note:
   Only affects the `newton_composite` inverse type, which builds an adaptive Newton polynomial of the order set by
   `PCAIRSetCoarsestPolyOrder()` for the operator, and then a second one of this order for the operator preconditioned by the first.
-  The polynomial applied has a degree that is the product of the two, having built Krylov bases of only those two sizes.
+  The polynomial applied has degree (poly_order + 1)(outer_order + 1) - 1, having built Krylov bases of only those two sizes.
   The `newton_composite` type can only be applied matrix-free, see `PCAIRSetCoarsestMatrixFreePolys()`.
 
 .seealso: [](ch_ksp), `PCAIR`, `PCAIRGetCoarsestCompositeOuterOrder()`, `PCAIRSetCoarsestPolyOrder()`, `PCAIRSetCoarsestInverseType()`
