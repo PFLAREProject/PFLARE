@@ -1212,7 +1212,9 @@ module gmres_poly_apply
 
       ! Local
       PetscErrorCode :: ierr
-      type(mat_ctxtype), pointer :: mat_ctx => null()
+      ! No initialiser, as that would make this a saved pointer and we use it after
+      ! the nested applies below
+      type(mat_ctxtype), pointer :: mat_ctx
 
       ! ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -1239,7 +1241,9 @@ module gmres_poly_apply
 
       ! Local
       PetscErrorCode :: ierr
-      type(mat_ctxtype), pointer :: mat_ctx => null()
+      ! No initialiser, as that would make this a saved pointer and we use it after
+      ! the nested applies below
+      type(mat_ctxtype), pointer :: mat_ctx
 
       ! ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

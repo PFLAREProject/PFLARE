@@ -795,6 +795,9 @@ run_tests_no_load_short_serial:
 	./adv_1d_multi_rhs -n 1000 -nrhs 5 -pc_pflareinv_matrix_free -pc_pflareinv_type neumann
 	@echo "Test multiple RHS block solve with a two-level composite Newton PCPFLAREINV"
 	./adv_1d_multi_rhs -n 1000 -nrhs 5 -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 7 -pc_pflareinv_composite_outer_order 5
+	@echo "Test multiple RHS block solve with PCAIR with two-level composite smoothers and coarse grid solver"
+	./adv_1d_multi_rhs -n 1000 -nrhs 5 -pc_type air -pc_air_coarsest_inverse_type newton_composite -pc_air_coarsest_poly_order 5 -pc_air_coarsest_composite_outer_order 3 -pc_air_coarsest_matrix_free_polys \
+	 -pc_air_smooth_type fc -pc_air_inverse_type newton_composite -pc_air_z_type lair -pc_air_poly_order 3 -pc_air_composite_outer_order 2 -pc_air_matrix_free_polys
 	@echo "Test multiple RHS block solve with PCAIR via PCMatApply"
 	./adv_1d_multi_rhs -n 1000 -nrhs 5 -pc_type air
 	@echo "Test multiple RHS block solve with a matrix-free PCAIR"
@@ -1728,6 +1731,9 @@ else
 	$(MPIEXEC) -n 2 ./adv_1d_multi_rhs -n 1000 -nrhs 5 -pc_pflareinv_matrix_free -pc_pflareinv_type newton
 	@echo "Test multiple RHS block solve with a two-level composite PCPFLAREINV in parallel"
 	$(MPIEXEC) -n 2 ./adv_1d_multi_rhs -n 1000 -nrhs 5 -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 7 -pc_pflareinv_composite_outer_order 5
+	@echo "Test multiple RHS block solve with PCAIR with two-level composite smoothers and coarse grid solver in parallel"
+	$(MPIEXEC) -n 2 ./adv_1d_multi_rhs -n 1000 -nrhs 5 -pc_type air -pc_air_coarsest_inverse_type newton_composite -pc_air_coarsest_poly_order 5 -pc_air_coarsest_composite_outer_order 3 -pc_air_coarsest_matrix_free_polys \
+	 -pc_air_smooth_type fc -pc_air_inverse_type newton_composite -pc_air_z_type lair -pc_air_poly_order 3 -pc_air_composite_outer_order 2 -pc_air_matrix_free_polys
 	@echo "Test PCAIR with two-level composite coarse grid solver and C point smoother, coefficients calculated on subcomms, with a view"
 	$(MPIEXEC) -n 4 ./adv_diff_fd -da_grid_x 40 -da_grid_y 40 -pc_type air -ksp_max_it 10 -pc_air_processor_agglom -pc_air_process_eq_limit 50 -pc_air_subcomm -pc_air_coarsest_subcomm \
 	 -pc_air_coarsest_inverse_type newton_composite -pc_air_coarsest_poly_order 5 -pc_air_coarsest_composite_outer_order 3 -pc_air_coarsest_matrix_free_polys \

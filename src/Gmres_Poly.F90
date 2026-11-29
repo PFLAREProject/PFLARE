@@ -134,7 +134,8 @@ module gmres_poly
       ! ~~~~~~       
 
       ! The two-level composite q1(A) q2(B), B = A q1(A): every product with B in the
-      ! outer polynomial is an apply of the inner polynomial and a matvec
+      ! outer polynomial is an apply of the inner polynomial and a matvec, and we count
+      ! one matvec for each root of a polynomial, as for the single newton polynomials
       if (inverse_type == PFLAREINV_NEWTON_COMPOSITE) then
          n_inner = 0
          n_outer = 0
@@ -142,7 +143,7 @@ module gmres_poly
             if (coefficients(i_loc,1) /= 0d0 .OR. coefficients(i_loc,2) /= 0d0) n_inner = n_inner + 1
             if (coefficients(i_loc,3) /= 0d0 .OR. coefficients(i_loc,4) /= 0d0) n_outer = n_outer + 1
          end do
-         matvecs = n_outer * (n_inner + 1) + n_inner
+         matvecs = n_outer * n_inner
          return
       end if
       

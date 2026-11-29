@@ -703,8 +703,28 @@ static PetscErrorCode MatProductNumeric_PFLARECompositeOp_Dense(Mat mat, Mat X, 
 
    // C = A W
    if (op->AW_product) {
-      PetscCall(MatProductNumeric(op->AW));
-      PetscCall(MatCopy(op->AW, C, SAME_NONZERO_PATTERN));
+      PetscBool host_dense;
+      PetscInt  lda_aw, lda_c;
+      // The product writes into AW. With host dense blocks we point AW at the storage
+      // of C for the product, which saves a copy of the block for every product with B
+      PetscCall(PetscObjectTypeCompareAny((PetscObject)C, &host_dense, MATSEQDENSE, MATMPIDENSE, ""));
+      if (host_dense) PetscCall(PetscObjectTypeCompareAny((PetscObject)op->AW, &host_dense, MATSEQDENSE, MATMPIDENSE, ""));
+      if (host_dense) {
+         PetscCall(MatDenseGetLDA(op->AW, &lda_aw));
+         PetscCall(MatDenseGetLDA(C, &lda_c));
+         host_dense = (PetscBool)(lda_aw == lda_c);
+      }
+      if (host_dense) {
+         PetscScalar *c_array;
+         PetscCall(MatDenseGetArrayWrite(C, &c_array));
+         PetscCall(MatDensePlaceArray(op->AW, c_array));
+         PetscCall(MatProductNumeric(op->AW));
+         PetscCall(MatDenseResetArray(op->AW));
+         PetscCall(MatDenseRestoreArrayWrite(C, &c_array));
+      } else {
+         PetscCall(MatProductNumeric(op->AW));
+         PetscCall(MatCopy(op->AW, C, SAME_NONZERO_PATTERN));
+      }
    } else {
       PetscCall(PFLAREMatMultColumns_Private(op->A, op->W, C));
    }

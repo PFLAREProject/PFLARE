@@ -40,9 +40,9 @@ PETSC_EXTERN void reset_inverse_mat_c(Mat *mat);
 // coeffs_ptr/row_size/col_size are in/out:
 //   *coeffs_ptr == NULL on entry  -> fresh: Fortran allocates, writes c_loc to *coeffs_ptr on return
 //   *coeffs_ptr != NULL on entry  -> reuse: existing coefficients used, polynomial step skipped
-PETSC_EXTERN void calculate_and_build_approximate_inverse_c(Mat *input_mat, PetscInt inverse_type, PetscInt order, \
-                     PetscInt sparsity_order, PetscInt matrix_free_int, PetscInt diag_scale_polys_int, \
-                     PetscInt subcomm_int, PetscInt arnoldi_block_size, PetscInt composite_outer_order, \
+PETSC_EXTERN void calculate_and_build_approximate_inverse_c(Mat *input_mat, int inverse_type, int order, \
+                     int sparsity_order, int matrix_free_int, int diag_scale_polys_int, \
+                     int subcomm_int, int arnoldi_block_size, int composite_outer_order, \
                      PetscReal **coeffs_ptr, PetscInt *row_size, PetscInt *col_size, \
                      Mat *inv_matrix);
 PETSC_EXTERN void pflareinv_shell_block_matapply_c(Mat *mat, Mat *X, Mat *Y, int *applied);

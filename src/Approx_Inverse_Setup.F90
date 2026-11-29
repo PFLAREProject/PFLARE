@@ -317,7 +317,8 @@ module approx_inverse_setup
       MPIU_Comm :: MPI_COMM_MATRIX, MPI_COMM_BUFFERS_MATRIX
       VecType :: vtype
       PetscInt :: local_rows, local_cols, global_rows, global_cols
-      integer :: errorcode, n_roots, n_cols
+      integer :: errorcode
+      integer, dimension(2) :: coeff_shape
       type(mat_ctxtype), pointer :: mat_ctx_da=>null()
       ! ~~~~~~    
 
@@ -509,12 +510,11 @@ module approx_inverse_setup
             ! The ranks on the subcomm may have resized coefficients to hold extra roots
             ! so the ranks not on the subcomm need to match that size before the broadcast
             ! The composite has four columns, the roots of its inner then its outer polynomial
-            n_roots = size(coefficients, 1)
-            n_cols  = size(coefficients, 2)
-            call MPI_Bcast(n_roots, 1, MPI_INTEGER, 0, MPI_COMM_MATRIX, errorcode)
-            if (n_roots /= size(coefficients, 1)) then
+            coeff_shape = shape(coefficients)
+            call MPI_Bcast(coeff_shape, 2, MPI_INTEGER, 0, MPI_COMM_MATRIX, errorcode)
+            if (any(coeff_shape /= shape(coefficients))) then
                deallocate(coefficients)
-               allocate(coefficients(n_roots, n_cols))
+               allocate(coefficients(coeff_shape(1), coeff_shape(2)))
             end if
 
             ! Have to broadcast the 2D real and imaginary roots
@@ -781,13 +781,8 @@ module approx_inverse_setup
          mat_ctx_scaled%mat = matrix
       end if
 
-      ! The two-level composite: its inner polynomial and B = A q1(A) both apply the matrix
-      ! (the outer polynomial applies B, which hasn't changed identity)
-      if (mat_ctx%is_composite) then
-         ierr = pflare_composite_op_set_mats_c(mat_ctx%composite_op%v, matrix%v, mat_ctx%composite_inner%v)
-         call MatShellGetContext(mat_ctx%composite_inner, mat_ctx_scaled, ierr)
-         mat_ctx_scaled%mat = matrix
-      end if
+      ! The two-level composite never gets here, its auto truncation test is not
+      ! run on a raw shell
 
    end subroutine repoint_mf_poly_inverse
 

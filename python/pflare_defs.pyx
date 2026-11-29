@@ -555,9 +555,12 @@ cpdef pcair_get_poly_coeffs(PC pc, int petsc_level, int which_inverse):
 
 	Returns
 	-------
-	numpy.ndarray, shape (n, 1_or_2), Fortran-contiguous
+	numpy.ndarray, shape (n, 1_2_or_4), Fortran-contiguous
 	    Column 0: real coefficients (power/Arnoldi/Neumann) or real roots (Newton).
 	    Column 1: imaginary roots (Newton basis only).
+	    The two-level composite (newton_composite) has 4 columns: the real and
+	    imaginary roots of its inner polynomial, then of its outer one, with zero
+	    rows where one has fewer roots than the other.
 	    n is poly_order+1, except with the newton basis, which can have
 	    more rows when extra roots are added for stability.
 	"""
@@ -790,6 +793,7 @@ cpdef pcair_set_poly_coeffs(PC pc, int petsc_level, int which_inverse, coeffs):
 	    Arnoldi bases. For the Newton bases (newton, newton_no_extra, newton_adaptive) the rows
 	    are the roots, whose number can differ between setups, so any shape
 	    (n, 2) with n >= poly_order+1 is accepted and PCAIR resizes its storage.
+	    The same holds for the two-level composite (newton_composite), with 4 columns.
 	    Every rank must pass the same coefficients; this is not checked, to
 	    keep the call cheap (no reductions).
 	"""
@@ -815,6 +819,9 @@ cpdef pcpflareinv_get_poly_coeffs(PC pc):
 	numpy.ndarray, shape (poly_order+1, 1_or_2), Fortran-contiguous
 	    Column 0: real coefficients (power/Arnoldi/Neumann) or real roots (Newton).
 	    Column 1: imaginary roots (Newton basis only).
+	    The two-level composite (newton_composite) has shape (n, 4): the real and
+	    imaginary roots of its inner polynomial, then of its outer one, with n the
+	    larger of their numbers of roots.
 	"""
 	cdef PetscReal *coeffs_ptr = NULL
 	cdef PetscInt rows = 0, cols = 0
@@ -837,7 +844,7 @@ cpdef pcpflareinv_set_poly_coeffs(PC pc, coeffs):
 	    A PCPFLAREINV preconditioner.
 	coeffs : numpy.ndarray
 	    Coefficient array as returned by pcpflareinv_get_poly_coeffs.
-	    Must have shape (poly_order+1, 1_or_2).
+	    Must have shape (poly_order+1, 1_or_2), or (n, 4) for the two-level composite.
 	"""
 	# See pcair_set_poly_coeffs: stage in the build's PetscReal dtype so the
 	# PetscReal* has the right element width under single precision.

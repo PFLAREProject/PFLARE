@@ -564,6 +564,22 @@ module pcair_interfaces
             size(coeffs, 2) == size(poly_data%coefficients, 2)) then
          poly_data%coefficients = coeffs
          poly_data%coefficients_set = .TRUE.
+         ! The two polynomials of a matrix-free composite point at the roots before the zero
+         ! padding of their columns, and the number of those can have changed
+         if (poly_data%inverse_type == PFLAREINV_NEWTON_COMPOSITE .AND. &
+               .NOT. PetscObjectIsNull(inv_matrix)) then
+            call MatGetTypeEffective(inv_matrix, mat_type, ierr)
+            if (mat_type == MATSHELL) then
+               call MatShellGetContext(inv_matrix, mat_ctx, ierr)
+               if (mat_ctx%is_composite) then
+                  if (associated(mat_ctx%coefficients)) then
+                     if (c_associated(c_loc(mat_ctx%coefficients(1)), c_loc(poly_data%coefficients(1, 1)))) then
+                        call point_mf_composite_roots(mat_ctx, poly_data%coefficients)
+                     end if
+                  end if
+               end if
+            end if
+         end if
          return
       end if
 

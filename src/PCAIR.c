@@ -263,6 +263,7 @@ static PetscErrorCode PCSetUp_AIR_c(PC pc)
    PCPFLAREINVType f_type, c_type, coarsest_type;
    PCAIRZType z_type;
    CFSplittingType cf_splitting_type;
+   char smooth_type[PETSC_MAX_PATH_LEN];
    PetscBool mf_polys, diag_scale, coarsest_mf_polys, coarsest_diag_scale;
 
    // The two-level composite polynomial can only be applied matrix-free, so it can be the
@@ -271,6 +272,9 @@ static PetscErrorCode PCSetUp_AIR_c(PC pc)
    PetscCall(PCAIRGetInverseType(pc, &f_type));
    PetscCall(PCAIRGetCInverseType(pc, &c_type));
    PetscCall(PCAIRGetCoarsestInverseType(pc, &coarsest_type));
+   // The C point inverse is only built if there is C point smoothing
+   PetscCall(PCAIRGetSmoothType(pc, smooth_type));
+   if (!strchr(smooth_type, 'c') && !strchr(smooth_type, 'C')) c_type = f_type;
    if (f_type == PFLAREINV_NEWTON_COMPOSITE || c_type == PFLAREINV_NEWTON_COMPOSITE) {
       PetscCall(PCAIRGetMatrixFreePolys(pc, &mf_polys));
       PetscCall(PCAIRGetDiagScalePolys(pc, &diag_scale));
@@ -3343,7 +3347,7 @@ PETSC_EXTERN PetscErrorCode PCAIRSetReuseAmount(PC pc, PetscInt input_int)
   polynomial and then of its outer one, with zero rows where one has fewer roots than the other, and its number of rows can differ in the same way. Only roots that are exactly zero are skipped when the polynomial is
   applied or built; any non-zero root, however small, is used. The number of roots can differ between setups (the
   extra roots `PFLAREINV_NEWTON` adds for stability depend on the matrix), so for these types row_size may differ
-  from the number of rows stored, as long as col_size is 2 and row_size is at least the polynomial order + 1. The
+  from the number of rows stored, as long as col_size is 2 (4 for the two-level composite) and row_size is at least the polynomial order + 1. The
   storage in `PCAIR` is then reallocated, which invalidates any pointer previously returned by
   `PCAIRGetPolyCoeffs()` for this petsc_level and which_inverse.
 
@@ -3371,7 +3375,7 @@ PETSC_EXTERN PetscErrorCode PCAIRSetPolyCoeffs(PC pc, PetscInt petsc_level, int 
    // Copies in, reallocating the internal storage if a Newton polynomial is given a different number of roots
    PCAIRSetPolyCoeffs_c(&pc, petsc_level, which_inverse, coeffs_ptr, row_size, col_size, &err_code, &min_rows);
    PetscCheck(err_code != 1, PETSC_COMM_SELF, PETSC_ERR_PLIB, "PCAIR stores no polynomial coefficients for which_inverse %d on petsc_level %" PetscInt_FMT, which_inverse, petsc_level);
-   PetscCheck(err_code == 0, PETSC_COMM_SELF, PETSC_ERR_ARG_SIZ, "Coefficient array is %" PetscInt_FMT " x %" PetscInt_FMT " but PCAIR stores %" PetscInt_FMT " x %" PetscInt_FMT " for which_inverse %d on petsc_level %" PetscInt_FMT "; only the Newton inverse types can change the number of rows, with 2 columns and at least %" PetscInt_FMT " rows", row_size, col_size, rows_internal, cols_internal, which_inverse, petsc_level, min_rows);
+   PetscCheck(err_code == 0, PETSC_COMM_SELF, PETSC_ERR_ARG_SIZ, "Coefficient array is %" PetscInt_FMT " x %" PetscInt_FMT " but PCAIR stores %" PetscInt_FMT " x %" PetscInt_FMT " for which_inverse %d on petsc_level %" PetscInt_FMT "; only the Newton inverse types can change the number of rows, with 2 columns (4 for the two-level composite) and at least %" PetscInt_FMT " rows", row_size, col_size, rows_internal, cols_internal, which_inverse, petsc_level, min_rows);
    PetscFunctionReturn(PETSC_SUCCESS);
 }
 
@@ -3983,7 +3987,7 @@ static PetscErrorCode PCView_AIR_c(PC pc, PetscViewer viewer)
             {
                PetscInt input_int_outer;
                PetscCall(PCAIRGetCompositeOuterOrder(pc, &input_int_outer));
-               PetscCall(PetscViewerASCIIPrintf(viewer, "    Two-level composite GMRES polynomial, newton basis with adaptive degree and extra roots, inner order %" PetscInt_FMT ", outer order %" PetscInt_FMT " \n", input_int_two, input_int_outer));
+               PetscCall(PetscViewerASCIIPrintf(viewer, "    F smooth: Two-level composite GMRES polynomial, newton basis with adaptive degree and extra roots, inner order %" PetscInt_FMT ", outer order %" PetscInt_FMT " \n", input_int_two, input_int_outer));
             }
             else if (input_type == PFLAREINV_SAI)
             {
@@ -4092,7 +4096,7 @@ static PetscErrorCode PCView_AIR_c(PC pc, PetscViewer viewer)
             {
                PetscInt input_int_outer;
                PetscCall(PCAIRGetCCompositeOuterOrder(pc, &input_int_outer));
-               PetscCall(PetscViewerASCIIPrintf(viewer, "    Two-level composite GMRES polynomial, newton basis with adaptive degree and extra roots, inner order %" PetscInt_FMT ", outer order %" PetscInt_FMT " \n", input_int_two, input_int_outer));
+               PetscCall(PetscViewerASCIIPrintf(viewer, "    C smooth: Two-level composite GMRES polynomial, newton basis with adaptive degree and extra roots, inner order %" PetscInt_FMT ", outer order %" PetscInt_FMT " \n", input_int_two, input_int_outer));
             }
             else if (input_type == PFLAREINV_SAI)
             {
