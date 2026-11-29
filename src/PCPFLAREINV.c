@@ -689,7 +689,9 @@ static PetscErrorCode PCPFLAREINVSetMatrixFree_PFLAREINV(PC pc, PetscBool flg)
 + coeffs - pointer to the column-major array of polynomial coefficients
 . rows   - the number of rows, equal to the polynomial order plus one (for the GMRES polynomial types the order is
            clamped to one less than the global number of rows on small matrices)
-- cols   - the number of columns, 1 for the power, Arnoldi, and Neumann inverse types, or 2 for the Newton types
+- cols   - the number of columns, 1 for the power, Arnoldi, and Neumann inverse types, 2 for the Newton types, or 4 for
+           the two-level composite (the real and imaginary parts of the roots of its inner polynomial, then of its outer one,
+           with zero rows where one has fewer roots than the other)
 
   Level: advanced
 
@@ -734,7 +736,9 @@ static PetscErrorCode PCPFLAREINVGetPolyCoeffs_PFLAREINV(PC pc, PetscReal **coef
 + pc     - the `PCPFLAREINV` preconditioner context
 . coeffs - the column-major array of polynomial coefficients
 . rows   - the number of rows, equal to the polynomial order plus one
-- cols   - the number of columns, 1 for the power, Arnoldi, and Neumann inverse types, or 2 for the Newton types
+- cols   - the number of columns, 1 for the power, Arnoldi, and Neumann inverse types, 2 for the Newton types, or 4 for
+           the two-level composite (the real and imaginary parts of the roots of its inner polynomial, then of its outer one,
+           with zero rows where one has fewer roots than the other)
 
   Level: advanced
 

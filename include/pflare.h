@@ -26,7 +26,7 @@
 . `PFLAREINV_JACOBI`          - unweighted Jacobi
 . `PFLAREINV_L1JACOBI`        - l1 Jacobi
 . `PFLAREINV_NEWTON_ADAPTIVE` - GMRES polynomial with the Newton basis, with the degree and the extra roots chosen adaptively
-- `PFLAREINV_NEWTON_COMPOSITE` - two-level composite of adaptive Newton basis GMRES polynomials; always applied matrix-free, `PCPFLAREINV` only
+- `PFLAREINV_NEWTON_COMPOSITE` - two-level composite of adaptive Newton basis GMRES polynomials; always applied matrix-free, so in `PCAIR` only where an inverse is not assembled (the coarse grid solver and the smoothers)
 
   Level: intermediate
 

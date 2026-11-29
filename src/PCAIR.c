@@ -3335,7 +3335,8 @@ PETSC_EXTERN PetscErrorCode PCAIRSetReuseAmount(PC pc, PetscInt input_int)
   row_size and col_size must match the sizes it returns, except for the Newton types described below.
 
   For the Newton types (`PFLAREINV_NEWTON`, `PFLAREINV_NEWTON_NO_EXTRA` and `PFLAREINV_NEWTON_ADAPTIVE`) the coefficients are the real and
-  imaginary parts of the roots, in 2 columns. Only roots that are exactly zero are skipped when the polynomial is
+  imaginary parts of the roots, in 2 columns. The two-level composite (`PFLAREINV_NEWTON_COMPOSITE`) has 4 columns, the roots of its inner
+  polynomial and then of its outer one, with zero rows where one has fewer roots than the other, and its number of rows can differ in the same way. Only roots that are exactly zero are skipped when the polynomial is
   applied or built; any non-zero root, however small, is used. The number of roots can differ between setups (the
   extra roots `PFLAREINV_NEWTON` adds for stability depend on the matrix), so for these types row_size may differ
   from the number of rows stored, as long as col_size is 2 and row_size is at least the polynomial order + 1. The

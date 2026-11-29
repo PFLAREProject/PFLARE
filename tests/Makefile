@@ -1073,6 +1073,15 @@ run_tests_no_load_serial:
 	./pflareinv_setcoeffs -pc_pflareinv_type newton
 	./pflareinv_setcoeffs -pc_pflareinv_type newton -pc_pflareinv_matrix_free
 	./pflareinv_setcoeffs -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 5
+	@echo "Test PCAIR get/set polynomial coefficients with a two-level composite coarse grid solver"
+	./ex6_getcoeffs -m 10 -n 10 -pc_type air -pc_air_coarsest_inverse_type newton_composite -pc_air_coarsest_poly_order 5 -pc_air_coarsest_composite_outer_order 3 -pc_air_coarsest_matrix_free_polys
+	@echo "Test PCPFLAREINV get/set polynomial coefficients - two-level composite"
+	./ex6_getcoeffs -m 10 -n 10 -pc_type pflareinv -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 5 -pc_pflareinv_composite_outer_order 3
+	./ex6f_getcoeffs -m 10 -n 10 -pc_type pflareinv -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 5 -pc_pflareinv_composite_outer_order 3
+	@echo "Test PCAIR with a two-level composite coarse grid solver, C point smoother, and a transposed apply"
+	./adv_diff_fd -da_grid_x 60 -da_grid_y 60 -pc_type air -pc_air_coarsest_inverse_type newton_composite -pc_air_coarsest_poly_order 5 -pc_air_coarsest_composite_outer_order 3 -pc_air_coarsest_matrix_free_polys -ksp_max_it 5
+	./adv_diff_fd -da_grid_x 60 -da_grid_y 60 -pc_type air -pc_air_smooth_type fc -pc_air_c_inverse_type newton_composite -pc_air_c_poly_order 3 -pc_air_c_composite_outer_order 2 -pc_air_matrix_free_polys -ksp_max_it 5
+	./pcair_apply_transpose -pc_air_coarsest_inverse_type newton_composite -pc_air_coarsest_poly_order 5 -pc_air_coarsest_composite_outer_order 3 -pc_air_coarsest_matrix_free_polys
 	./pflareinv_setcoeffs -pc_pflareinv_type neumann
 	./pflareinv_setcoeffs -pc_pflareinv_type neumann -pc_pflareinv_matrix_free
 	@echo "Test the assembled fixed sparsity polynomial inverses on a matrix with empty rows"
