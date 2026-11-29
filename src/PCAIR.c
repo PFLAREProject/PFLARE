@@ -2030,9 +2030,8 @@ PETSC_EXTERN PetscErrorCode PCAIRSetProcessEqLimit(PC pc, PetscInt input_int)
   Note:
   Only relevant after processor agglomeration (see `PCAIRSetProcessorAgglom()`) has left some MPI ranks with no
   rows, and only affects the basis-building reductions of the `PFLAREINV_ARNOLDI`, `PFLAREINV_NEWTON`,
-  `PFLAREINV_NEWTON_NO_EXTRA`, and `PFLAREINV_NEWTON_ADAPTIVE` polynomial inverse types (see `PCAIRSetInverseType()`). It does not apply to the
+  `PFLAREINV_NEWTON_NO_EXTRA`, `PFLAREINV_NEWTON_ADAPTIVE` and `PFLAREINV_NEWTON_COMPOSITE` polynomial inverse types (see `PCAIRSetInverseType()`). It does not apply to the
   `PFLAREINV_POWER` basis, which needs no such reductions; enabling it with the power basis is an error.
-  It is ignored by the `PFLAREINV_NEWTON_COMPOSITE` type.
 
 .seealso: [](ch_ksp), `PCAIR`, `PCAIRGetSubcomm()`, `PCAIRSetProcessorAgglom()`, `PCAIRSetInverseType()`
 @*/
@@ -4293,6 +4292,22 @@ static PetscErrorCode PCView_AIR_c(PC pc, PetscViewer viewer)
          PCAIRGetNumLevels_c(&pc, &num_levels);
          if (num_levels > 0) PCAIRGetPolyCoeffs_c(&pc, 0, COEFFS_INV_COARSE, &coeffs, &coeffs_rows, &coeffs_cols);
          PetscCall(PFLAREViewNewtonRoots_Private(viewer, "      ", coeffs, coeffs_rows, coeffs_cols));
+      }
+      if (input_type == PFLAREINV_NEWTON_COMPOSITE)
+      {
+         // The roots only exist once there is a hierarchy
+         // The four columns are the roots of the inner polynomial, then of the outer one
+         PetscInt num_levels, coeffs_rows = 0, coeffs_cols = 0;
+         PetscReal *coeffs = NULL;
+         PCAIRGetNumLevels_c(&pc, &num_levels);
+         if (num_levels > 0) PCAIRGetPolyCoeffs_c(&pc, 0, COEFFS_INV_COARSE, &coeffs, &coeffs_rows, &coeffs_cols);
+         if (coeffs && coeffs_cols == 4)
+         {
+            PetscCall(PetscViewerASCIIPrintf(viewer, "      inner polynomial: \n"));
+            PetscCall(PFLAREViewNewtonRoots_Private(viewer, "        ", coeffs, coeffs_rows, 2));
+            PetscCall(PetscViewerASCIIPrintf(viewer, "      outer polynomial: \n"));
+            PetscCall(PFLAREViewNewtonRoots_Private(viewer, "        ", coeffs + 2 * coeffs_rows, coeffs_rows, 2));
+         }
       }
       if (input_type != PFLAREINV_WJACOBI && input_type != PFLAREINV_JACOBI && input_type != PFLAREINV_L1JACOBI)
       {

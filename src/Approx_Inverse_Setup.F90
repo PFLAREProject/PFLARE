@@ -317,7 +317,7 @@ module approx_inverse_setup
       MPIU_Comm :: MPI_COMM_MATRIX, MPI_COMM_BUFFERS_MATRIX
       VecType :: vtype
       PetscInt :: local_rows, local_cols, global_rows, global_cols
-      integer :: errorcode, n_roots
+      integer :: errorcode, n_roots, n_cols
       type(mat_ctxtype), pointer :: mat_ctx_da=>null()
       ! ~~~~~~    
 
@@ -330,7 +330,8 @@ module approx_inverse_setup
             (inverse_type == PFLAREINV_ARNOLDI .OR. &
             inverse_type == PFLAREINV_NEWTON .OR. &
             inverse_type == PFLAREINV_NEWTON_NO_EXTRA .OR. &
-            inverse_type == PFLAREINV_NEWTON_ADAPTIVE)) then
+            inverse_type == PFLAREINV_NEWTON_ADAPTIVE .OR. &
+            inverse_type == PFLAREINV_NEWTON_COMPOSITE)) then
 
          ! Create a version of matrix on a subcomm and store it in buffers%matrix
          ! If all ranks have entries, then this just returns a pointer to the original 
@@ -503,15 +504,17 @@ module approx_inverse_setup
 
          ! Gmres polynomial with Newton basis - Can only use matrix-free
          else if (inverse_type == PFLAREINV_NEWTON .OR. inverse_type == PFLAREINV_NEWTON_NO_EXTRA .OR. &
-         inverse_type == PFLAREINV_NEWTON_ADAPTIVE) then
+         inverse_type == PFLAREINV_NEWTON_ADAPTIVE .OR. inverse_type == PFLAREINV_NEWTON_COMPOSITE) then
 
             ! The ranks on the subcomm may have resized coefficients to hold extra roots
             ! so the ranks not on the subcomm need to match that size before the broadcast
+            ! The composite has four columns, the roots of its inner then its outer polynomial
             n_roots = size(coefficients, 1)
+            n_cols  = size(coefficients, 2)
             call MPI_Bcast(n_roots, 1, MPI_INTEGER, 0, MPI_COMM_MATRIX, errorcode)
             if (n_roots /= size(coefficients, 1)) then
                deallocate(coefficients)
-               allocate(coefficients(n_roots, 2))
+               allocate(coefficients(n_roots, n_cols))
             end if
 
             ! Have to broadcast the 2D real and imaginary roots

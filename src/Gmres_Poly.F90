@@ -62,7 +62,8 @@ module gmres_poly
           inverse_type == PFLAREINV_ARNOLDI .OR. &
           inverse_type == PFLAREINV_NEWTON .OR. &
           inverse_type == PFLAREINV_NEWTON_NO_EXTRA .OR. &
-          inverse_type == PFLAREINV_NEWTON_ADAPTIVE) then
+          inverse_type == PFLAREINV_NEWTON_ADAPTIVE .OR. &
+          inverse_type == PFLAREINV_NEWTON_COMPOSITE) then
          poly_data%buffers%subcomm = subcomm
       end if   
       poly_data%buffers%proc_stride = int(proc_stride)
