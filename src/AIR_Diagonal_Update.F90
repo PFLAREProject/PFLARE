@@ -118,7 +118,8 @@ module air_diagonal_update
                   air_data%inv_A_ff_poly_data(our_level), &
                   air_data%options%matrix_free_polys, air_data%options%diag_scale_polys, &
                   our_level, MAT_INV_AFF, air_data%inv_A_ff(our_level), &
-                  air_data%options%arnoldi_block_size)
+                  air_data%options%arnoldi_block_size, &
+                  air_data%options%composite_outer_order)
 
          ! ~~~~~~~~~~~~
          ! Update A_cc and its inverse if we're C smoothing
@@ -141,7 +142,9 @@ module air_diagonal_update
                      air_data%options%matrix_free_polys, air_data%options%diag_scale_polys, &
                      our_level, MAT_INV_ACC, air_data%inv_A_cc(our_level), &
                      merge(air_data%options%arnoldi_block_size, air_data%options%c_arnoldi_block_size, &
-                           air_data%options%c_arnoldi_block_size == -1))
+                           air_data%options%c_arnoldi_block_size == -1), &
+                  merge(air_data%options%composite_outer_order, air_data%options%c_composite_outer_order, &
+                        air_data%options%c_composite_outer_order == -1))
          end if
 
          ! ~~~~~~~~~~~~
@@ -255,7 +258,8 @@ module air_diagonal_update
                air_data%inv_coarsest_poly_data, &
                air_data%options%coarsest_matrix_free_polys, air_data%options%coarsest_diag_scale_polys, &
                no_levels, MAT_INV_AFF, air_data%inv_A_ff(no_levels), &
-               air_data%options%coarsest_arnoldi_block_size)
+               air_data%options%coarsest_arnoldi_block_size, &
+                  air_data%options%coarsest_composite_outer_order)
 
       call timer_finish(TIMER_ID_AIR_SETUP)
 
@@ -353,7 +357,7 @@ module air_diagonal_update
 ! -------------------------------------------------------------------------------------------------------------------------------
 
    subroutine rebuild_approximate_inverse(air_data, matrix, poly_data, matrix_free, diag_scale_polys, &
-                  our_level, reuse_index, inv_matrix, arnoldi_block_size)
+                  our_level, reuse_index, inv_matrix, arnoldi_block_size, composite_outer_order)
 
       ! Rebuilds an approximate inverse in place after the values of matrix have changed
       ! The inverse keeps its sparsity as only the diagonal of matrix changes
@@ -366,7 +370,7 @@ module air_diagonal_update
       type(gmres_poly_data), intent(inout)    :: poly_data
       logical, intent(in)                     :: matrix_free, diag_scale_polys
       integer, intent(in)                     :: our_level, reuse_index
-      integer, intent(in), optional           :: arnoldi_block_size
+      integer, intent(in), optional           :: arnoldi_block_size, composite_outer_order
       type(tMat), intent(inout)               :: inv_matrix
       ! ~~~~~~
 
@@ -380,7 +384,7 @@ module air_diagonal_update
                   poly_data%gmres_poly_order, &
                   diag_scale_polys, &
                   poly_data%buffers, &
-                  poly_data%coefficients, arnoldi_block_size)
+                  poly_data%coefficients, arnoldi_block_size, composite_outer_order)
          poly_data%coefficients_set = inverse_type_is_polynomial(poly_data%inverse_type)
       end if
 

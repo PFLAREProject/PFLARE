@@ -7,7 +7,8 @@ module pcair_interfaces
    use air_mg_stats, only: compute_stats
    use pflare_parameters, only: COEFFS_INV_AFF, COEFFS_INV_AFF_DROPPED, COEFFS_INV_ACC, COEFFS_INV_COARSE, &
          PFLAREINV_NEWTON, PFLAREINV_NEWTON_NO_EXTRA, &
-         PFLAREINV_NEWTON_ADAPTIVE
+         PFLAREINV_NEWTON_ADAPTIVE, PFLAREINV_NEWTON_COMPOSITE
+   use approx_inverse_setup, only: point_mf_composite_roots
    use gmres_poly_data_type, only: gmres_poly_data
    use matshell_data_type, only: mat_ctxtype
    use gmres_poly_newton, only: point_mf_newton_roots
@@ -529,6 +530,7 @@ module pcair_interfaces
       MatType                               :: mat_type
       PetscErrorCode                        :: ierr
       logical                               :: newton
+      integer                               :: n_cols
       ! ~~~~~~~~
 
       err_code = 0
@@ -546,7 +548,11 @@ module pcair_interfaces
 
       newton = poly_data%inverse_type == PFLAREINV_NEWTON .OR. &
                poly_data%inverse_type == PFLAREINV_NEWTON_NO_EXTRA .OR. &
-               poly_data%inverse_type == PFLAREINV_NEWTON_ADAPTIVE
+               poly_data%inverse_type == PFLAREINV_NEWTON_ADAPTIVE .OR. &
+               poly_data%inverse_type == PFLAREINV_NEWTON_COMPOSITE
+      ! The two-level composite stores the roots of its two newton polynomials side by side
+      n_cols = 2
+      if (poly_data%inverse_type == PFLAREINV_NEWTON_COMPOSITE) n_cols = 4
       if (newton) then
          min_rows = poly_data%gmres_poly_order + 1
       else
@@ -563,13 +569,13 @@ module pcair_interfaces
 
       ! Only the number of rows (roots) of a Newton polynomial can change
       ! The builders assume at least poly_order + 1 roots
-      if (.NOT. newton .OR. size(coeffs, 2) /= 2 .OR. size(coeffs, 1) < min_rows) then
+      if (.NOT. newton .OR. size(coeffs, 2) /= n_cols .OR. size(coeffs, 1) < min_rows) then
          err_code = 2
          return
       end if
 
       old_coeffs => poly_data%coefficients
-      allocate(poly_data%coefficients(size(coeffs, 1), 2))
+      allocate(poly_data%coefficients(size(coeffs, 1), n_cols))
       poly_data%coefficients = coeffs
       poly_data%coefficients_set = .TRUE.
 
@@ -582,7 +588,13 @@ module pcair_interfaces
          call MatGetTypeEffective(inv_matrix, mat_type, ierr)
          if (mat_type == MATSHELL) then
             call MatShellGetContext(inv_matrix, mat_ctx, ierr)
-            if (associated(mat_ctx%real_roots, old_coeffs(:, 1))) then
+            if (mat_ctx%is_composite) then
+               if (associated(mat_ctx%coefficients)) then
+                  if (c_associated(c_loc(mat_ctx%coefficients(1)), c_loc(old_coeffs(1, 1)))) then
+                     call point_mf_composite_roots(mat_ctx, poly_data%coefficients)
+                  end if
+               end if
+            else if (associated(mat_ctx%real_roots, old_coeffs(:, 1))) then
                call point_mf_newton_roots(mat_ctx, poly_data%coefficients)
             end if
          end if
@@ -1199,6 +1211,30 @@ module pcair_interfaces
       ierr = 0
 
    end subroutine PCAIRGetCArnoldiBlockSize
+
+! -------------------------------------------------------------------------------------------------------------------------------
+
+   subroutine PCAIRGetCCompositeOuterOrder(pc, outer_order, ierr) 
+
+      ! ~~~~~~~~
+      type(tPC), intent(inout)      :: pc
+      PetscInt, intent(out)         :: outer_order
+      PetscErrorCode, intent(out)   :: ierr
+
+      type(air_options), pointer :: options
+      ! ~~~~~~~~
+
+      ! Get the options
+      call PCAIRGetOptions(pc, options)    
+      ! If unset (-1) this defaults to the F point smoother value
+      if (options%c_composite_outer_order == -1) then
+         outer_order = options%composite_outer_order
+      else
+         outer_order = options%c_composite_outer_order
+      end if
+      ierr = 0
+
+   end subroutine PCAIRGetCCompositeOuterOrder
    
 ! -------------------------------------------------------------------------------------------------------------------------------
 
@@ -1261,6 +1297,25 @@ module pcair_interfaces
       ierr = 0
 
    end subroutine PCAIRGetArnoldiBlockSize
+
+! -------------------------------------------------------------------------------------------------------------------------------
+
+   subroutine PCAIRGetCompositeOuterOrder(pc, outer_order, ierr) 
+
+      ! ~~~~~~~~
+      type(tPC), intent(inout)      :: pc
+      PetscInt, intent(out)         :: outer_order
+      PetscErrorCode, intent(out)   :: ierr
+
+      type(air_options), pointer :: options
+      ! ~~~~~~~~
+
+      ! Get the options
+      call PCAIRGetOptions(pc, options)    
+      outer_order = options%composite_outer_order
+      ierr = 0
+
+   end subroutine PCAIRGetCompositeOuterOrder
    
 ! -------------------------------------------------------------------------------------------------------------------------------
 
@@ -1337,6 +1392,25 @@ module pcair_interfaces
       ierr = 0
 
    end subroutine PCAIRGetCoarsestArnoldiBlockSize
+
+! -------------------------------------------------------------------------------------------------------------------------------
+
+   subroutine PCAIRGetCoarsestCompositeOuterOrder(pc, outer_order, ierr) 
+
+      ! ~~~~~~~~
+      type(tPC), intent(inout)      :: pc
+      PetscInt, intent(out)         :: outer_order
+      PetscErrorCode, intent(out)   :: ierr
+
+      type(air_options), pointer :: options
+      ! ~~~~~~~~
+
+      ! Get the options
+      call PCAIRGetOptions(pc, options)    
+      outer_order = options%coarsest_composite_outer_order
+      ierr = 0
+
+   end subroutine PCAIRGetCoarsestCompositeOuterOrder
    
 ! -------------------------------------------------------------------------------------------------------------------------------
 
@@ -2669,6 +2743,44 @@ module pcair_interfaces
       ierr = 0
 
    end subroutine PCAIRSetArnoldiBlockSize
+
+! -------------------------------------------------------------------------------------------------------------------------------
+
+   subroutine PCAIRSetCompositeOuterOrder(pc, outer_order, ierr) 
+
+      ! ~~~~~~~~
+      type(tPC), intent(inout)      :: pc
+      PetscInt, intent(in)          :: outer_order
+      PetscErrorCode, intent(out)   :: ierr
+
+      type(air_options), pointer :: options
+      type(tPC)                  :: pc_shell      
+      PetscInt                   :: old_int
+      ! ~~~~~~~~
+
+      if (outer_order < 0) then
+         ierr = PETSC_ERR_ARG_OUTOFRANGE
+         call PetscError(PETSC_COMM_SELF, ierr, PETSC_ERROR_INITIAL, &
+                  "Composite outer order must not be negative")
+         return
+      end if
+
+      call PCAIRGetCompositeOuterOrder(pc, old_int, ierr)
+      if (old_int == outer_order) then
+         ierr = 0
+         return
+      end if
+
+      ! Set the options
+      call PCAIRGetOptionsAndShell(pc, options, pc_shell)    
+      call PCReset(pc_shell, ierr)
+      call PCReset_AIR_Shell(pc_shell, ierr)
+      call PCMarkNotSetUp_c(pc%v)      
+
+      options%composite_outer_order = int(outer_order)
+      ierr = 0
+
+   end subroutine PCAIRSetCompositeOuterOrder
    
 ! -------------------------------------------------------------------------------------------------------------------------------
 
@@ -2794,6 +2906,49 @@ module pcair_interfaces
       ierr = 0
 
    end subroutine PCAIRSetCArnoldiBlockSize
+
+! -------------------------------------------------------------------------------------------------------------------------------
+
+   subroutine PCAIRSetCCompositeOuterOrder(pc, outer_order, ierr) 
+
+      ! ~~~~~~~~
+      type(tPC), intent(inout)      :: pc
+      PetscInt, intent(in)          :: outer_order
+      PetscErrorCode, intent(out)   :: ierr
+
+      type(air_options), pointer :: options
+      type(tPC)                  :: pc_shell      
+      PetscInt                   :: old_int
+      ! ~~~~~~~~
+
+      ! -1 is how an unset value is stored, ie it follows the F point value
+      if (outer_order < -1) then
+         ierr = PETSC_ERR_ARG_OUTOFRANGE
+         call PetscError(PETSC_COMM_SELF, ierr, PETSC_ERROR_INITIAL, &
+                  "C point composite outer order must not be negative (or -1 to follow the F point value)")
+         return
+      end if
+
+      call PCAIRGetCCompositeOuterOrder(pc, old_int, ierr)
+      if (old_int == outer_order) then
+         ! Still record the value as explicitly set, so it no longer
+         ! follows the F point smoother value, but no reset is needed
+         call PCAIRGetOptions(pc, options)
+         options%c_composite_outer_order = int(outer_order)
+         ierr = 0
+         return
+      end if
+
+      ! Set the options
+      call PCAIRGetOptionsAndShell(pc, options, pc_shell)    
+      call PCReset(pc_shell, ierr)
+      call PCReset_AIR_Shell(pc_shell, ierr)
+      call PCMarkNotSetUp_c(pc%v)      
+
+      options%c_composite_outer_order = int(outer_order)
+      ierr = 0
+
+   end subroutine PCAIRSetCCompositeOuterOrder
    
 ! -------------------------------------------------------------------------------------------------------------------------------
 
@@ -2945,6 +3100,44 @@ module pcair_interfaces
       ierr = 0
 
    end subroutine PCAIRSetCoarsestArnoldiBlockSize
+
+! -------------------------------------------------------------------------------------------------------------------------------
+
+   subroutine PCAIRSetCoarsestCompositeOuterOrder(pc, outer_order, ierr) 
+
+      ! ~~~~~~~~
+      type(tPC), intent(inout)      :: pc
+      PetscInt, intent(in)          :: outer_order
+      PetscErrorCode, intent(out)   :: ierr
+
+      type(air_options), pointer :: options
+      type(tPC)                  :: pc_shell      
+      PetscInt                   :: old_int
+      ! ~~~~~~~~
+
+      if (outer_order < 0) then
+         ierr = PETSC_ERR_ARG_OUTOFRANGE
+         call PetscError(PETSC_COMM_SELF, ierr, PETSC_ERROR_INITIAL, &
+                  "Coarsest composite outer order must not be negative")
+         return
+      end if
+
+      call PCAIRGetCoarsestCompositeOuterOrder(pc, old_int, ierr)
+      if (old_int == outer_order) then
+         ierr = 0
+         return
+      end if
+
+      ! Set the options
+      call PCAIRGetOptionsAndShell(pc, options, pc_shell)    
+      call PCReset(pc_shell, ierr)
+      call PCReset_AIR_Shell(pc_shell, ierr)
+      call PCMarkNotSetUp_c(pc%v)      
+
+      options%coarsest_composite_outer_order = int(outer_order)
+      ierr = 0
+
+   end subroutine PCAIRSetCoarsestCompositeOuterOrder
    
 ! -------------------------------------------------------------------------------------------------------------------------------
 

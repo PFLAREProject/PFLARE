@@ -194,6 +194,10 @@ module air_data_type
       ! basis inverse types. Zero is the ordinary Arnoldi
       ! -pc_air_arnoldi_block_size
       integer :: arnoldi_block_size = 0
+      ! The order of the outer polynomial of the F point smoother inverse, for the
+      ! newton_composite inverse type
+      ! -pc_air_composite_outer_order
+      integer :: composite_outer_order = 4
       ! This is the order of sparsity we use if we assemble our approximate inverses
       ! If z_type == 0 this also determines what distance our grid-transfer operators are
       ! distance = inverse_sparsity_order + 1
@@ -214,6 +218,10 @@ module air_data_type
       ! If unset (-1) this follows the F point smoother value
       ! -pc_air_c_arnoldi_block_size
       integer :: c_arnoldi_block_size = -1
+      ! The order of the outer polynomial of the C point smoother inverse, for the
+      ! newton_composite inverse type. If unset (-1) this follows the F point smoother value
+      ! -pc_air_c_composite_outer_order
+      integer :: c_composite_outer_order = -1
       ! Inverse sparsity order for c smoothing
       ! If unset (-1) this defaults to whatever the F point smoother is
       ! -pc_air_c_inverse_sparsity_order
@@ -229,6 +237,10 @@ module air_data_type
       ! basis inverse types. Zero is the ordinary Arnoldi
       ! -pc_air_coarsest_arnoldi_block_size
       integer :: coarsest_arnoldi_block_size = 0
+      ! The order of the outer polynomial of the coarse grid solver, for the
+      ! newton_composite inverse type
+      ! -pc_air_coarsest_composite_outer_order
+      integer :: coarsest_composite_outer_order = 4
       ! -pc_air_coarsest_inverse_sparsity_order
       integer :: coarsest_inverse_sparsity_order = 1
       ! -pc_air_coarsest_matrix_free_polys

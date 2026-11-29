@@ -62,14 +62,17 @@ PETSC_EXTERN void PCAIRGetCInverseType_c(PC *pc, PCPFLAREINVType *inverse_type);
 PETSC_EXTERN void PCAIRGetZType_c(PC *pc, PCAIRZType *z_type);
 PETSC_EXTERN void PCAIRGetPolyOrder_c(PC *pc, PetscInt *input_int);
 PETSC_EXTERN void PCAIRGetArnoldiBlockSize_c(PC *pc, PetscInt *input_int);
+PETSC_EXTERN void PCAIRGetCompositeOuterOrder_c(PC *pc, PetscInt *input_int);
 PETSC_EXTERN void PCAIRGetLairDistance_c(PC *pc, PetscInt *input_int);
 PETSC_EXTERN void PCAIRGetInverseSparsityOrder_c(PC *pc, PetscInt *input_int);
 PETSC_EXTERN void PCAIRGetCPolyOrder_c(PC *pc, PetscInt *input_int);
 PETSC_EXTERN void PCAIRGetCArnoldiBlockSize_c(PC *pc, PetscInt *input_int);
+PETSC_EXTERN void PCAIRGetCCompositeOuterOrder_c(PC *pc, PetscInt *input_int);
 PETSC_EXTERN void PCAIRGetCInverseSparsityOrder_c(PC *pc, PetscInt *input_int);
 PETSC_EXTERN void PCAIRGetCoarsestInverseType_c(PC *pc, PCPFLAREINVType *inverse_type);
 PETSC_EXTERN void PCAIRGetCoarsestPolyOrder_c(PC *pc, PetscInt *input_int);
 PETSC_EXTERN void PCAIRGetCoarsestArnoldiBlockSize_c(PC *pc, PetscInt *input_int);
+PETSC_EXTERN void PCAIRGetCoarsestCompositeOuterOrder_c(PC *pc, PetscInt *input_int);
 PETSC_EXTERN void PCAIRGetCoarsestInverseSparsityOrder_c(PC *pc, PetscInt *input_int);
 PETSC_EXTERN void PCAIRGetCoarsestMatrixFreePolys_c(PC *pc, PetscBool *input_bool);
 PETSC_EXTERN void PCAIRGetCoarsestDiagScalePolys_c(PC *pc, PetscBool *input_bool);
@@ -121,14 +124,17 @@ PETSC_EXTERN void PCAIRSetZType_c(PC *pc, PCAIRZType z_type);
 PETSC_EXTERN void PCAIRSetLairDistance_c(PC *pc, PetscInt input_int);
 PETSC_EXTERN void PCAIRSetPolyOrder_c(PC *pc, PetscInt input_int);
 PETSC_EXTERN void PCAIRSetArnoldiBlockSize_c(PC *pc, PetscInt input_int);
+PETSC_EXTERN void PCAIRSetCompositeOuterOrder_c(PC *pc, PetscInt input_int);
 PETSC_EXTERN void PCAIRSetInverseSparsityOrder_c(PC *pc, PetscInt input_int);
 PETSC_EXTERN void PCAIRSetCInverseType_c(PC *pc, PCPFLAREINVType inverse_type);
 PETSC_EXTERN void PCAIRSetCPolyOrder_c(PC *pc, PetscInt input_int);
 PETSC_EXTERN void PCAIRSetCArnoldiBlockSize_c(PC *pc, PetscInt input_int);
+PETSC_EXTERN void PCAIRSetCCompositeOuterOrder_c(PC *pc, PetscInt input_int);
 PETSC_EXTERN void PCAIRSetCInverseSparsityOrder_c(PC *pc, PetscInt input_int);
 PETSC_EXTERN void PCAIRSetCoarsestInverseType_c(PC *pc, PCPFLAREINVType inverse_type);
 PETSC_EXTERN void PCAIRSetCoarsestPolyOrder_c(PC *pc, PetscInt input_int);
 PETSC_EXTERN void PCAIRSetCoarsestArnoldiBlockSize_c(PC *pc, PetscInt input_int);
+PETSC_EXTERN void PCAIRSetCoarsestCompositeOuterOrder_c(PC *pc, PetscInt input_int);
 PETSC_EXTERN void PCAIRSetCoarsestInverseSparsityOrder_c(PC *pc, PetscInt input_int);
 PETSC_EXTERN void PCAIRSetCoarsestMatrixFreePolys_c(PC *pc, PetscBool input_bool);
 PETSC_EXTERN void PCAIRSetCoarsestDiagScalePolys_c(PC *pc, PetscBool input_bool);
@@ -254,6 +260,32 @@ static PetscErrorCode PCSetUp_AIR_c(PC pc)
    PC *pc_air_shell = (PC *)pc->data;
    PC pcmg;
    const char *prefix;
+   PCPFLAREINVType f_type, c_type, coarsest_type;
+   PCAIRZType z_type;
+   PetscBool mf_polys, diag_scale, coarsest_mf_polys, coarsest_diag_scale;
+
+   // The two-level composite polynomial can only be applied matrix-free, so it can be the
+   // coarse grid solver or a smoother, but not an inverse that has to be assembled:
+   // with a z_type of product the F point inverse also builds the grid-transfer operators
+   PetscCall(PCAIRGetInverseType(pc, &f_type));
+   PetscCall(PCAIRGetCInverseType(pc, &c_type));
+   PetscCall(PCAIRGetCoarsestInverseType(pc, &coarsest_type));
+   if (f_type == PFLAREINV_NEWTON_COMPOSITE || c_type == PFLAREINV_NEWTON_COMPOSITE) {
+      PetscCall(PCAIRGetMatrixFreePolys(pc, &mf_polys));
+      PetscCall(PCAIRGetDiagScalePolys(pc, &diag_scale));
+      PetscCheck(mf_polys, PetscObjectComm((PetscObject)pc), PETSC_ERR_SUP, "The newton_composite inverse type can only be applied matrix-free, use -pc_air_matrix_free_polys");
+      PetscCheck(!diag_scale, PetscObjectComm((PetscObject)pc), PETSC_ERR_SUP, "The newton_composite inverse type cannot be used with -pc_air_diag_scale_polys");
+   }
+   if (f_type == PFLAREINV_NEWTON_COMPOSITE) {
+      PetscCall(PCAIRGetZType(pc, &z_type));
+      PetscCheck(z_type != AIR_Z_PRODUCT, PetscObjectComm((PetscObject)pc), PETSC_ERR_SUP, "The newton_composite inverse type cannot be assembled to build the grid-transfer operators, so it cannot be the F point inverse type with a z_type of product - use it as the coarse grid solver or the C point smoother, or use a z_type of lair or sai");
+   }
+   if (coarsest_type == PFLAREINV_NEWTON_COMPOSITE) {
+      PetscCall(PCAIRGetCoarsestMatrixFreePolys(pc, &coarsest_mf_polys));
+      PetscCall(PCAIRGetCoarsestDiagScalePolys(pc, &coarsest_diag_scale));
+      PetscCheck(coarsest_mf_polys, PetscObjectComm((PetscObject)pc), PETSC_ERR_SUP, "The newton_composite inverse type can only be applied matrix-free, use -pc_air_coarsest_matrix_free_polys");
+      PetscCheck(!coarsest_diag_scale, PetscObjectComm((PetscObject)pc), PETSC_ERR_SUP, "The newton_composite inverse type cannot be used with -pc_air_coarsest_diag_scale_polys");
+   }
 
    // The pc_air_shell doesn't have any operators yet
    // as they are not available yet in pccreate
@@ -1083,6 +1115,28 @@ PETSC_EXTERN PetscErrorCode PCAIRGetArnoldiBlockSize(PC pc, PetscInt *input_int)
    PetscFunctionReturn(PETSC_SUCCESS);
 }
 /*@
+  PCAIRGetCompositeOuterOrder - Returns the order of the outer polynomial of a `newton_composite` `PCAIR` F-point smoother inverse
+
+  Not Collective
+
+  Input Parameter:
+. pc - the `PCAIR` preconditioner context
+
+  Output Parameter:
+. input_int - the order of the outer polynomial
+
+  Level: advanced
+
+.seealso: [](ch_ksp), `PCAIR`, `PCAIRSetCompositeOuterOrder()`, `PCAIRGetPolyOrder()`, `PCAIRGetCCompositeOuterOrder()`
+@*/
+PETSC_EXTERN PetscErrorCode PCAIRGetCompositeOuterOrder(PC pc, PetscInt *input_int)
+{
+   PetscFunctionBegin;
+   PetscCall(PCAIRCheckType(pc));
+   PCAIRGetCompositeOuterOrder_c(&pc, input_int);
+   PetscFunctionReturn(PETSC_SUCCESS);
+}
+/*@
   PCAIRGetLairDistance - Returns the distance of the grid-transfer operators used by `PCAIR` when the `PCAIRZType` is `AIR_Z_LAIR` or `AIR_Z_LAIR_SAI`
 
   Not Collective
@@ -1174,6 +1228,31 @@ PETSC_EXTERN PetscErrorCode PCAIRGetCArnoldiBlockSize(PC pc, PetscInt *input_int
    PetscFunctionReturn(PETSC_SUCCESS);
 }
 /*@
+  PCAIRGetCCompositeOuterOrder - Returns the order of the outer polynomial of a `newton_composite` `PCAIR` C-point smoother inverse
+
+  Not Collective
+
+  Input Parameter:
+. pc - the `PCAIR` preconditioner context
+
+  Output Parameter:
+. input_int - the order of the outer polynomial
+
+  Level: advanced
+
+  Note:
+  If it has not been set this returns the F-point value, see `PCAIRGetCompositeOuterOrder()`.
+
+.seealso: [](ch_ksp), `PCAIR`, `PCAIRSetCCompositeOuterOrder()`, `PCAIRGetCompositeOuterOrder()`, `PCAIRGetCPolyOrder()`
+@*/
+PETSC_EXTERN PetscErrorCode PCAIRGetCCompositeOuterOrder(PC pc, PetscInt *input_int)
+{
+   PetscFunctionBegin;
+   PetscCall(PCAIRCheckType(pc));
+   PCAIRGetCCompositeOuterOrder_c(&pc, input_int);
+   PetscFunctionReturn(PETSC_SUCCESS);
+}
+/*@
   PCAIRGetCInverseSparsityOrder - Returns the power of the operator matrix used as the sparsity pattern of assembled `PCAIR` C-point approximate inverses
 
   Not Collective
@@ -1259,6 +1338,28 @@ PETSC_EXTERN PetscErrorCode PCAIRGetCoarsestArnoldiBlockSize(PC pc, PetscInt *in
    PetscFunctionBegin;
    PetscCall(PCAIRCheckType(pc));
    PCAIRGetCoarsestArnoldiBlockSize_c(&pc, input_int);
+   PetscFunctionReturn(PETSC_SUCCESS);
+}
+/*@
+  PCAIRGetCoarsestCompositeOuterOrder - Returns the order of the outer polynomial of a `newton_composite` `PCAIR` coarse-grid solver
+
+  Not Collective
+
+  Input Parameter:
+. pc - the `PCAIR` preconditioner context
+
+  Output Parameter:
+. input_int - the order of the outer polynomial
+
+  Level: advanced
+
+.seealso: [](ch_ksp), `PCAIR`, `PCAIRSetCoarsestCompositeOuterOrder()`, `PCAIRGetCoarsestPolyOrder()`, `PCAIRGetCoarsestInverseType()`
+@*/
+PETSC_EXTERN PetscErrorCode PCAIRGetCoarsestCompositeOuterOrder(PC pc, PetscInt *input_int)
+{
+   PetscFunctionBegin;
+   PetscCall(PCAIRCheckType(pc));
+   PCAIRGetCoarsestCompositeOuterOrder_c(&pc, input_int);
    PetscFunctionReturn(PETSC_SUCCESS);
 }
 /*@
@@ -2411,7 +2512,6 @@ PETSC_EXTERN PetscErrorCode PCAIRSetInverseType(PC pc, PCPFLAREINVType inverse_t
 {
    PetscFunctionBegin;
    PetscCall(PCAIRCheckType(pc));
-   PetscCheck(inverse_type != PFLAREINV_NEWTON_COMPOSITE, PetscObjectComm((PetscObject)pc), PETSC_ERR_SUP, "The newton_composite inverse type is only available in PCPFLAREINV");
    PCAIRSetInverseType_c(&pc, inverse_type);
    PetscFunctionReturn(PETSC_SUCCESS);
 }
@@ -2440,7 +2540,6 @@ PETSC_EXTERN PetscErrorCode PCAIRSetCInverseType(PC pc, PCPFLAREINVType inverse_
 {
    PetscFunctionBegin;
    PetscCall(PCAIRCheckType(pc));
-   PetscCheck(inverse_type != PFLAREINV_NEWTON_COMPOSITE, PetscObjectComm((PetscObject)pc), PETSC_ERR_SUP, "The newton_composite inverse type is only available in PCPFLAREINV");
    PCAIRSetCInverseType_c(&pc, inverse_type);
    PetscFunctionReturn(PETSC_SUCCESS);
 }
@@ -2561,6 +2660,36 @@ PETSC_EXTERN PetscErrorCode PCAIRSetArnoldiBlockSize(PC pc, PetscInt input_int)
    PetscFunctionReturn(PETSC_SUCCESS);
 }
 /*@
+  PCAIRSetCompositeOuterOrder - Sets the order of the outer polynomial of a `newton_composite` `PCAIR` F-point smoother inverse
+
+  Logically Collective
+
+  Input Parameters:
++ pc        - the `PCAIR` preconditioner context
+- input_int - the order of the outer polynomial
+
+  Options Database Key:
+. -pc_air_composite_outer_order outer_order - order of the outer polynomial of the `newton_composite` inverse type; defaults to 4
+
+  Level: intermediate
+
+  Note:
+  Only affects the `newton_composite` inverse type, which builds an adaptive Newton polynomial of the order set by
+  `PCAIRSetPolyOrder()` for the operator, and then a second one of this order for the operator preconditioned by the first.
+  The polynomial applied has a degree that is the product of the two, having built Krylov bases of only those two sizes.
+  The `newton_composite` type can only be applied matrix-free, see `PCAIRSetMatrixFreePolys()`.
+
+.seealso: [](ch_ksp), `PCAIR`, `PCAIRGetCompositeOuterOrder()`, `PCAIRSetPolyOrder()`, `PCAIRSetInverseType()`, `PCAIRSetCCompositeOuterOrder()`, `PCAIRSetCoarsestCompositeOuterOrder()`
+@*/
+PETSC_EXTERN PetscErrorCode PCAIRSetCompositeOuterOrder(PC pc, PetscInt input_int)
+{
+   PetscFunctionBegin;
+   PetscCall(PCAIRCheckType(pc));
+   PetscCheck(input_int >= 0, PetscObjectComm((PetscObject)pc), PETSC_ERR_ARG_OUTOFRANGE, "Composite outer order %" PetscInt_FMT " must not be negative", input_int);
+   PCAIRSetCompositeOuterOrder_c(&pc, input_int);
+   PetscFunctionReturn(PETSC_SUCCESS);
+}
+/*@
   PCAIRSetInverseSparsityOrder - Sets the power of the operator matrix used as the sparsity pattern of assembled `PCAIR` approximate inverses
 
   Logically Collective
@@ -2647,6 +2776,37 @@ PETSC_EXTERN PetscErrorCode PCAIRSetCArnoldiBlockSize(PC pc, PetscInt input_int)
    PetscFunctionReturn(PETSC_SUCCESS);
 }
 /*@
+  PCAIRSetCCompositeOuterOrder - Sets the order of the outer polynomial of a `newton_composite` `PCAIR` C-point smoother inverse
+
+  Logically Collective
+
+  Input Parameters:
++ pc        - the `PCAIR` preconditioner context
+- input_int - the order of the outer polynomial
+
+  Options Database Key:
+. -pc_air_c_composite_outer_order outer_order - order of the outer polynomial of the `newton_composite` inverse type; if unset, defaults to the same as `-pc_air_composite_outer_order`
+
+  Level: intermediate
+
+  Note:
+  Only affects the `newton_composite` inverse type, which builds an adaptive Newton polynomial of the order set by
+  `PCAIRSetCPolyOrder()` for the operator, and then a second one of this order for the operator preconditioned by the first.
+  The polynomial applied has a degree that is the product of the two, having built Krylov bases of only those two sizes.
+  The `newton_composite` type can only be applied matrix-free, see `PCAIRSetMatrixFreePolys()`.
+  If left unset it follows the F-point value (see `PCAIRSetCompositeOuterOrder()`).
+
+.seealso: [](ch_ksp), `PCAIR`, `PCAIRGetCCompositeOuterOrder()`, `PCAIRSetCompositeOuterOrder()`, `PCAIRSetCInverseType()`
+@*/
+PETSC_EXTERN PetscErrorCode PCAIRSetCCompositeOuterOrder(PC pc, PetscInt input_int)
+{
+   PetscFunctionBegin;
+   PetscCall(PCAIRCheckType(pc));
+   PetscCheck(input_int >= -1, PetscObjectComm((PetscObject)pc), PETSC_ERR_ARG_OUTOFRANGE, "C point composite outer order %" PetscInt_FMT " must not be negative (or -1 to follow the F point value)", input_int);
+   PCAIRSetCCompositeOuterOrder_c(&pc, input_int);
+   PetscFunctionReturn(PETSC_SUCCESS);
+}
+/*@
   PCAIRSetCInverseSparsityOrder - Sets the power of the operator matrix used as the sparsity pattern of assembled `PCAIR` C-point approximate inverses
 
   Logically Collective
@@ -2699,7 +2859,6 @@ PETSC_EXTERN PetscErrorCode PCAIRSetCoarsestInverseType(PC pc, PCPFLAREINVType i
 {
    PetscFunctionBegin;
    PetscCall(PCAIRCheckType(pc));
-   PetscCheck(inverse_type != PFLAREINV_NEWTON_COMPOSITE, PetscObjectComm((PetscObject)pc), PETSC_ERR_SUP, "The newton_composite inverse type is only available in PCPFLAREINV");
    PCAIRSetCoarsestInverseType_c(&pc, inverse_type);
    PetscFunctionReturn(PETSC_SUCCESS);
 }
@@ -2762,6 +2921,36 @@ PETSC_EXTERN PetscErrorCode PCAIRSetCoarsestArnoldiBlockSize(PC pc, PetscInt inp
    PetscCall(PCAIRCheckType(pc));
    PetscCheck(input_int >= 0, PetscObjectComm((PetscObject)pc), PETSC_ERR_ARG_OUTOFRANGE, "Coarsest Arnoldi block size %" PetscInt_FMT " must not be negative", input_int);
    PCAIRSetCoarsestArnoldiBlockSize_c(&pc, input_int);
+   PetscFunctionReturn(PETSC_SUCCESS);
+}
+/*@
+  PCAIRSetCoarsestCompositeOuterOrder - Sets the order of the outer polynomial of a `newton_composite` `PCAIR` coarse-grid solver
+
+  Logically Collective
+
+  Input Parameters:
++ pc        - the `PCAIR` preconditioner context
+- input_int - the order of the outer polynomial
+
+  Options Database Key:
+. -pc_air_coarsest_composite_outer_order outer_order - order of the outer polynomial of the `newton_composite` inverse type; defaults to 4
+
+  Level: intermediate
+
+  Note:
+  Only affects the `newton_composite` inverse type, which builds an adaptive Newton polynomial of the order set by
+  `PCAIRSetCoarsestPolyOrder()` for the operator, and then a second one of this order for the operator preconditioned by the first.
+  The polynomial applied has a degree that is the product of the two, having built Krylov bases of only those two sizes.
+  The `newton_composite` type can only be applied matrix-free, see `PCAIRSetCoarsestMatrixFreePolys()`.
+
+.seealso: [](ch_ksp), `PCAIR`, `PCAIRGetCoarsestCompositeOuterOrder()`, `PCAIRSetCoarsestPolyOrder()`, `PCAIRSetCoarsestInverseType()`
+@*/
+PETSC_EXTERN PetscErrorCode PCAIRSetCoarsestCompositeOuterOrder(PC pc, PetscInt input_int)
+{
+   PetscFunctionBegin;
+   PetscCall(PCAIRCheckType(pc));
+   PetscCheck(input_int >= 0, PetscObjectComm((PetscObject)pc), PETSC_ERR_ARG_OUTOFRANGE, "Coarsest composite outer order %" PetscInt_FMT " must not be negative", input_int);
+   PCAIRSetCoarsestCompositeOuterOrder_c(&pc, input_int);
    PetscFunctionReturn(PETSC_SUCCESS);
 }
 /*@
@@ -3368,7 +3557,7 @@ static PetscErrorCode PCSetFromOptions_AIR_c(PC pc, PetscOptionItems PetscOption
    PetscCall(PetscOptionsInt("-pc_air_auto_truncate_start_level", "Use auto truncation from this level", "PCAIRSetAutoTruncateStartLevel", old_int, &input_int, NULL));
    PetscCall(PCAIRSetAutoTruncateStartLevel(pc, input_int));
    // ~~~~ 
-   const char *const PCPFLAREINVTypes[] = {"POWER", "ARNOLDI", "NEWTON", "NEWTON_NO_EXTRA", "NEUMANN", "SAI", "ISAI", "WJACOBI", "JACOBI", "L1JACOBI", "NEWTON_ADAPTIVE", "PCPFLAREINVType", "PFLAREINV_", NULL};
+   const char *const PCPFLAREINVTypes[] = {"POWER", "ARNOLDI", "NEWTON", "NEWTON_NO_EXTRA", "NEUMANN", "SAI", "ISAI", "WJACOBI", "JACOBI", "L1JACOBI", "NEWTON_ADAPTIVE", "NEWTON_COMPOSITE", "PCPFLAREINVType", "PFLAREINV_", NULL};
    PetscCall(PCAIRGetInverseType(pc, &old_type));
    type = old_type;
    PetscCall(PetscOptionsEnum("-pc_air_inverse_type", "Inverse type", "PCPFLAREINVSetType", PCPFLAREINVTypes, (PetscEnum)old_type, (PetscEnum *)&type, &flg));
@@ -3402,6 +3591,11 @@ static PetscErrorCode PCSetFromOptions_AIR_c(PC pc, PetscOptionItems PetscOption
    PetscCall(PetscOptionsInt("-pc_air_arnoldi_block_size", "Block size of the s-step Arnoldi of a Newton basis inverse", "PCAIRSetArnoldiBlockSize", old_int, &input_int, NULL));
    PetscCall(PCAIRSetArnoldiBlockSize(pc, input_int));
    // ~~~~ 
+   PetscCall(PCAIRGetCompositeOuterOrder(pc, &old_int));
+   input_int = old_int;
+   PetscCall(PetscOptionsInt("-pc_air_composite_outer_order", "Order of the outer polynomial of a newton_composite inverse", "PCAIRSetCompositeOuterOrder", old_int, &input_int, NULL));
+   PetscCall(PCAIRSetCompositeOuterOrder(pc, input_int));
+   // ~~~~ 
    PetscCall(PCAIRGetInverseSparsityOrder(pc, &old_int));
    input_int = old_int;
    PetscCall(PetscOptionsInt("-pc_air_inverse_sparsity_order", "Inverse sparsity order", "PCAIRSetInverseSparsityOrder", old_int, &input_int, NULL));
@@ -3418,6 +3612,12 @@ static PetscErrorCode PCSetFromOptions_AIR_c(PC pc, PetscOptionItems PetscOption
    input_int = old_int;
    PetscCall(PetscOptionsInt("-pc_air_c_arnoldi_block_size", "C point block size of the s-step Arnoldi", "PCAIRSetCArnoldiBlockSize", old_int, &input_int, &flg));
    if (flg) PetscCall(PCAIRSetCArnoldiBlockSize(pc, input_int));
+   // ~~~~ 
+   // If not explicitly set, the getter returns the F point smoother value
+   PetscCall(PCAIRGetCCompositeOuterOrder(pc, &old_int));
+   input_int = old_int;
+   PetscCall(PetscOptionsInt("-pc_air_c_composite_outer_order", "C point order of the outer polynomial of a newton_composite inverse", "PCAIRSetCCompositeOuterOrder", old_int, &input_int, &flg));
+   if (flg) PetscCall(PCAIRSetCCompositeOuterOrder(pc, input_int));
    // ~~~~ 
    // If not explicitly set, the getter returns the F point smoother value
    PetscCall(PCAIRGetCInverseSparsityOrder(pc, &old_int));
@@ -3439,6 +3639,11 @@ static PetscErrorCode PCSetFromOptions_AIR_c(PC pc, PetscOptionItems PetscOption
    input_int = old_int;
    PetscCall(PetscOptionsInt("-pc_air_coarsest_arnoldi_block_size", "Block size of the s-step Arnoldi of a Newton basis coarse grid solver", "PCAIRSetCoarsestArnoldiBlockSize", old_int, &input_int, NULL));
    PetscCall(PCAIRSetCoarsestArnoldiBlockSize(pc, input_int));
+   // ~~~~
+   PetscCall(PCAIRGetCoarsestCompositeOuterOrder(pc, &old_int));
+   input_int = old_int;
+   PetscCall(PetscOptionsInt("-pc_air_coarsest_composite_outer_order", "Order of the outer polynomial of a newton_composite coarse grid solver", "PCAIRSetCoarsestCompositeOuterOrder", old_int, &input_int, NULL));
+   PetscCall(PCAIRSetCoarsestCompositeOuterOrder(pc, input_int));
    // ~~~~ 
    PetscCall(PCAIRGetCoarsestInverseSparsityOrder(pc, &old_int));
    input_int = old_int;
@@ -3650,6 +3855,12 @@ static PetscErrorCode PCView_AIR_c(PC pc, PetscViewer viewer)
                PetscCall(PetscViewerASCIIPrintf(viewer, "      with diagonal scaling \n"));
             }            
          }
+         else if (input_type == PFLAREINV_NEWTON_COMPOSITE)
+         {
+            PetscInt input_int_outer;
+            PetscCall(PCAIRGetCompositeOuterOrder(pc, &input_int_outer));
+            PetscCall(PetscViewerASCIIPrintf(viewer, "    Two-level composite GMRES polynomial, newton basis with adaptive degree and extra roots, inner order %" PetscInt_FMT ", outer order %" PetscInt_FMT " \n", input_int_two, input_int_outer));
+         }
          else if (input_type == PFLAREINV_SAI)
          {
             PetscCall(PetscViewerASCIIPrintf(viewer, "    SAI \n"));
@@ -3763,6 +3974,12 @@ static PetscErrorCode PCView_AIR_c(PC pc, PetscViewer viewer)
                   PetscCall(PetscViewerASCIIPrintf(viewer, "      with diagonal scaling \n"));
                }
             }
+            else if (input_type == PFLAREINV_NEWTON_COMPOSITE)
+            {
+               PetscInt input_int_outer;
+               PetscCall(PCAIRGetCompositeOuterOrder(pc, &input_int_outer));
+               PetscCall(PetscViewerASCIIPrintf(viewer, "    Two-level composite GMRES polynomial, newton basis with adaptive degree and extra roots, inner order %" PetscInt_FMT ", outer order %" PetscInt_FMT " \n", input_int_two, input_int_outer));
+            }
             else if (input_type == PFLAREINV_SAI)
             {
                PetscCall(PetscViewerASCIIPrintf(viewer, "    F smooth: SAI \n"));      
@@ -3865,6 +4082,12 @@ static PetscErrorCode PCView_AIR_c(PC pc, PetscViewer viewer)
                {
                   PetscCall(PetscViewerASCIIPrintf(viewer, "      with diagonal scaling \n"));
                }
+            }
+            else if (input_type == PFLAREINV_NEWTON_COMPOSITE)
+            {
+               PetscInt input_int_outer;
+               PetscCall(PCAIRGetCCompositeOuterOrder(pc, &input_int_outer));
+               PetscCall(PetscViewerASCIIPrintf(viewer, "    Two-level composite GMRES polynomial, newton basis with adaptive degree and extra roots, inner order %" PetscInt_FMT ", outer order %" PetscInt_FMT " \n", input_int_two, input_int_outer));
             }
             else if (input_type == PFLAREINV_SAI)
             {
@@ -4025,6 +4248,12 @@ static PetscErrorCode PCView_AIR_c(PC pc, PetscViewer viewer)
          {
             PetscCall(PetscViewerASCIIPrintf(viewer, "      with diagonal scaling \n"));
          }          
+      }
+      else if (input_type == PFLAREINV_NEWTON_COMPOSITE)
+      {
+         PetscInt input_int_outer;
+         PetscCall(PCAIRGetCoarsestCompositeOuterOrder(pc, &input_int_outer));
+         PetscCall(PetscViewerASCIIPrintf(viewer, "    Two-level composite GMRES polynomial, newton basis with adaptive degree and extra roots, inner order %" PetscInt_FMT ", outer order %" PetscInt_FMT " \n", input_int_two, input_int_outer));
       }
       else if (input_type == PFLAREINV_SAI)
       {

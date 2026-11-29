@@ -84,13 +84,16 @@ cdef extern:
 	PetscErrorCode PCAIRGetLairDistance(PetscPC pc, PetscInt *distance)
 	PetscErrorCode PCAIRGetPolyOrder(PetscPC pc, PetscInt *order)
 	PetscErrorCode PCAIRGetArnoldiBlockSize(PetscPC pc, PetscInt *block_size)
+	PetscErrorCode PCAIRGetCompositeOuterOrder(PetscPC pc, PetscInt *outer_order)
 	PetscErrorCode PCAIRGetInverseSparsityOrder(PetscPC pc, PetscInt *order)
 	PetscErrorCode PCAIRGetCPolyOrder(PetscPC pc, PetscInt *order)
 	PetscErrorCode PCAIRGetCArnoldiBlockSize(PetscPC pc, PetscInt *block_size)
+	PetscErrorCode PCAIRGetCCompositeOuterOrder(PetscPC pc, PetscInt *outer_order)
 	PetscErrorCode PCAIRGetCInverseSparsityOrder(PetscPC pc, PetscInt *order)
 	PetscErrorCode PCAIRGetCoarsestInverseType(PetscPC pc, int *inv_type)
 	PetscErrorCode PCAIRGetCoarsestPolyOrder(PetscPC pc, PetscInt *order)
 	PetscErrorCode PCAIRGetCoarsestArnoldiBlockSize(PetscPC pc, PetscInt *block_size)
+	PetscErrorCode PCAIRGetCoarsestCompositeOuterOrder(PetscPC pc, PetscInt *outer_order)
 	PetscErrorCode PCAIRGetCoarsestInverseSparsityOrder(PetscPC pc, PetscInt *order)
 	PetscErrorCode PCAIRGetCoarsestMatrixFreePolys(PetscPC pc, PetscBool *mf)
 	PetscErrorCode PCAIRGetCoarsestDiagScalePolys(PetscPC pc, PetscBool *scale)
@@ -153,13 +156,16 @@ cdef extern:
 	PetscErrorCode PCAIRSetLairDistance(PetscPC pc, PetscInt distance)
 	PetscErrorCode PCAIRSetPolyOrder(PetscPC pc, PetscInt order)
 	PetscErrorCode PCAIRSetArnoldiBlockSize(PetscPC pc, PetscInt block_size)
+	PetscErrorCode PCAIRSetCompositeOuterOrder(PetscPC pc, PetscInt outer_order)
 	PetscErrorCode PCAIRSetInverseSparsityOrder(PetscPC pc, PetscInt order)
 	PetscErrorCode PCAIRSetCPolyOrder(PetscPC pc, PetscInt order)
 	PetscErrorCode PCAIRSetCArnoldiBlockSize(PetscPC pc, PetscInt block_size)
+	PetscErrorCode PCAIRSetCCompositeOuterOrder(PetscPC pc, PetscInt outer_order)
 	PetscErrorCode PCAIRSetCInverseSparsityOrder(PetscPC pc, PetscInt order)
 	PetscErrorCode PCAIRSetCoarsestInverseType(PetscPC pc, int inv_type)
 	PetscErrorCode PCAIRSetCoarsestPolyOrder(PetscPC pc, PetscInt order)
 	PetscErrorCode PCAIRSetCoarsestArnoldiBlockSize(PetscPC pc, PetscInt block_size)
+	PetscErrorCode PCAIRSetCoarsestCompositeOuterOrder(PetscPC pc, PetscInt outer_order)
 	PetscErrorCode PCAIRSetCoarsestInverseSparsityOrder(PetscPC pc, PetscInt order)
 	PetscErrorCode PCAIRSetCoarsestMatrixFreePolys(PetscPC pc, PetscBool mf)
 	PetscErrorCode PCAIRSetCoarsestDiagScalePolys(PetscPC pc, PetscBool scale)
@@ -395,6 +401,11 @@ cpdef int pcair_get_arnoldi_block_size(PC pc):
 	CHKERR(PCAIRGetArnoldiBlockSize(pc.pc, &result))
 	return <int>result
 
+cpdef int pcair_get_composite_outer_order(PC pc):
+	cdef PetscInt result = 0
+	CHKERR(PCAIRGetCompositeOuterOrder(pc.pc, &result))
+	return <int>result
+
 cpdef int pcair_get_inverse_sparsity_order(PC pc):
 	cdef PetscInt result = 0
 	CHKERR(PCAIRGetInverseSparsityOrder(pc.pc, &result))
@@ -408,6 +419,11 @@ cpdef int pcair_get_c_poly_order(PC pc):
 cpdef int pcair_get_c_arnoldi_block_size(PC pc):
 	cdef PetscInt result = 0
 	CHKERR(PCAIRGetCArnoldiBlockSize(pc.pc, &result))
+	return <int>result
+
+cpdef int pcair_get_c_composite_outer_order(PC pc):
+	cdef PetscInt result = 0
+	CHKERR(PCAIRGetCCompositeOuterOrder(pc.pc, &result))
 	return <int>result
 
 cpdef int pcair_get_c_inverse_sparsity_order(PC pc):
@@ -428,6 +444,11 @@ cpdef int pcair_get_coarsest_poly_order(PC pc):
 cpdef int pcair_get_coarsest_arnoldi_block_size(PC pc):
 	cdef PetscInt result = 0
 	CHKERR(PCAIRGetCoarsestArnoldiBlockSize(pc.pc, &result))
+	return <int>result
+
+cpdef int pcair_get_coarsest_composite_outer_order(PC pc):
+	cdef PetscInt result = 0
+	CHKERR(PCAIRGetCoarsestCompositeOuterOrder(pc.pc, &result))
 	return <int>result
 
 cpdef int pcair_get_coarsest_inverse_sparsity_order(PC pc):
@@ -668,6 +689,9 @@ cpdef pcair_set_poly_order(PC pc, int order):
 cpdef pcair_set_arnoldi_block_size(PC pc, int block_size):
 	CHKERR(PCAIRSetArnoldiBlockSize(pc.pc, <PetscInt>block_size))
 
+cpdef pcair_set_composite_outer_order(PC pc, int outer_order):
+	CHKERR(PCAIRSetCompositeOuterOrder(pc.pc, <PetscInt>outer_order))
+
 cpdef pcair_set_inverse_sparsity_order(PC pc, int order):
 	CHKERR(PCAIRSetInverseSparsityOrder(pc.pc, <PetscInt>order))
 
@@ -676,6 +700,9 @@ cpdef pcair_set_c_poly_order(PC pc, int order):
 
 cpdef pcair_set_c_arnoldi_block_size(PC pc, int block_size):
 	CHKERR(PCAIRSetCArnoldiBlockSize(pc.pc, <PetscInt>block_size))
+
+cpdef pcair_set_c_composite_outer_order(PC pc, int outer_order):
+	CHKERR(PCAIRSetCCompositeOuterOrder(pc.pc, <PetscInt>outer_order))
 
 cpdef pcair_set_c_inverse_sparsity_order(PC pc, int order):
 	CHKERR(PCAIRSetCInverseSparsityOrder(pc.pc, <PetscInt>order))
@@ -688,6 +715,9 @@ cpdef pcair_set_coarsest_poly_order(PC pc, int order):
 
 cpdef pcair_set_coarsest_arnoldi_block_size(PC pc, int block_size):
 	CHKERR(PCAIRSetCoarsestArnoldiBlockSize(pc.pc, <PetscInt>block_size))
+
+cpdef pcair_set_coarsest_composite_outer_order(PC pc, int outer_order):
+	CHKERR(PCAIRSetCoarsestCompositeOuterOrder(pc.pc, <PetscInt>outer_order))
 
 cpdef pcair_set_coarsest_inverse_sparsity_order(PC pc, int order):
 	CHKERR(PCAIRSetCoarsestInverseSparsityOrder(pc.pc, <PetscInt>order))

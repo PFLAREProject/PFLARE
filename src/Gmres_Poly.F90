@@ -5,7 +5,7 @@ module gmres_poly
    use c_petsc_interfaces, only: mat_mult_powers_share_sparsity_kokkos, mat_mult_powers_share_sparsity_raw_kokkos, &
          raw_copy_to_mat_kokkos, vec_duplicate_vecs_c
    use pflare_parameters, only: PFLAREINV_POWER, PFLAREINV_ARNOLDI, PFLAREINV_NEWTON, &
-         PFLAREINV_NEWTON_NO_EXTRA, PFLAREINV_NEWTON_ADAPTIVE, MF_VEC_DIAG, MF_VEC_RHS, MF_VEC_TEMP, &
+         PFLAREINV_NEWTON_NO_EXTRA, PFLAREINV_NEWTON_ADAPTIVE, PFLAREINV_NEWTON_COMPOSITE, MF_VEC_DIAG, MF_VEC_RHS, MF_VEC_TEMP, &
          MF_VEC_TEMP_TWO, MF_VEC_TEMP_THREE, &
          PFLARE_TOL_ARNOLDI, PFLARE_TOL_MATFREE_4EM11, &
          PFLARE_TOL_LUCKY, PFLARE_ONE, PFLARE_ZERO, PFLARE_MINUS_ONE, PFLARE_MATMULT_FILL, &
@@ -54,6 +54,7 @@ module gmres_poly
       type(gmres_poly_data), intent(inout)              :: poly_data
 
       logical :: newton, wrong_size
+      integer :: n_cols
       ! ~~~~~~
 
       ! For gmres polynomial calculation we can move the reductions onto a subcomm
@@ -86,11 +87,14 @@ module gmres_poly
       ! size for a polynomial of this order, e.g. if the coarsest grid changed size
       ! A Newton polynomial can store more roots than poly_order + 1, but not fewer
       ! Changing the options that set the order resets the PC, which frees the coefficients
+      ! The two-level composite stores the roots of its two newton polynomials side by side
       newton = inverse_type == PFLAREINV_NEWTON .OR. inverse_type == PFLAREINV_NEWTON_NO_EXTRA .OR. &
-      inverse_type == PFLAREINV_NEWTON_ADAPTIVE
+      inverse_type == PFLAREINV_NEWTON_ADAPTIVE .OR. inverse_type == PFLAREINV_NEWTON_COMPOSITE
+      n_cols = 2
+      if (inverse_type == PFLAREINV_NEWTON_COMPOSITE) n_cols = 4
       if (associated(poly_data%coefficients)) then
          if (newton) then
-            wrong_size = size(poly_data%coefficients, 2) /= 2 .OR. &
+            wrong_size = size(poly_data%coefficients, 2) /= n_cols .OR. &
                          size(poly_data%coefficients, 1) < poly_data%gmres_poly_order + 1
          else
             wrong_size = size(poly_data%coefficients, 2) /= 1 .OR. &
@@ -104,7 +108,7 @@ module gmres_poly
       if (.NOT. associated(poly_data%coefficients)) then
          ! Newton basis we have to store real and imag roots
          if (newton) then
-            allocate(poly_data%coefficients(poly_data%gmres_poly_order + 1, 2))
+            allocate(poly_data%coefficients(poly_data%gmres_poly_order + 1, n_cols))
          else
             allocate(poly_data%coefficients(poly_data%gmres_poly_order + 1, 1))
          end if
@@ -125,8 +129,21 @@ module gmres_poly
       PetscReal, dimension(:, :), intent(in)                 :: coefficients
       integer, intent(out)                              :: matvecs
 
-      integer :: i_loc
+      integer :: i_loc, n_inner, n_outer
       ! ~~~~~~       
+
+      ! The two-level composite q1(A) q2(B), B = A q1(A): every product with B in the
+      ! outer polynomial is an apply of the inner polynomial and a matvec
+      if (inverse_type == PFLAREINV_NEWTON_COMPOSITE) then
+         n_inner = 0
+         n_outer = 0
+         do i_loc = 1, size(coefficients,1)
+            if (coefficients(i_loc,1) /= 0d0 .OR. coefficients(i_loc,2) /= 0d0) n_inner = n_inner + 1
+            if (coefficients(i_loc,3) /= 0d0 .OR. coefficients(i_loc,4) /= 0d0) n_outer = n_outer + 1
+         end do
+         matvecs = n_outer * (n_inner + 1) + n_inner
+         return
+      end if
       
       ! What order is our polynomial
       matvecs = size(coefficients,1)

@@ -965,11 +965,11 @@ module approx_inverse_setup
       type(tMat), intent(inout)                                     :: inv_matrix
 
       PetscInt :: global_rows, global_cols, local_rows, local_cols
-      integer :: errorcode, n_inner, n_outer
+      integer :: errorcode
       PetscErrorCode :: ierr
       MPIU_Comm :: MPI_COMM_MATRIX
       VecType :: vtype
-      type(mat_ctxtype), pointer :: mat_ctx => null(), level_ctx => null()
+      type(mat_ctxtype), pointer :: mat_ctx => null()
       type(tMat) :: temp_mat
       ! ~~~~~~
 
@@ -1020,13 +1020,6 @@ module approx_inverse_setup
       end if
 
       mat_ctx%mat = matrix
-      ! Pointer remapping turns the 2D coefficients into the 1D mat_ctx%coefficients
-      ! If the caller sets mat_ctx%own_coefficients, the context reset deallocates
-      ! through this pointer, which frees the whole 2D array
-      mat_ctx%coefficients(1:4*size(coefficients, 1)) => coefficients(:, :)
-
-      n_inner = composite_n_roots(coefficients, 1)
-      n_outer = composite_n_roots(coefficients, 3)
 
       ! ~~~~~~~
       ! q1(A)
@@ -1034,10 +1027,6 @@ module approx_inverse_setup
       temp_mat = mat_ctx%composite_inner
       call ensure_composite_level_shell(matrix, matrix, temp_mat)
       mat_ctx%composite_inner = temp_mat
-      call MatShellGetContext(temp_mat, level_ctx, ierr)
-      level_ctx%real_roots => coefficients(1:n_inner, 1)
-      level_ctx%imag_roots => coefficients(1:n_inner, 2)
-      level_ctx%coefficients => coefficients(1:n_inner, 1)
 
       ! ~~~~~~~
       ! B = A q1(A)
@@ -1060,12 +1049,54 @@ module approx_inverse_setup
       temp_mat = mat_ctx%composite_outer
       call ensure_composite_level_shell(mat_ctx%composite_op, matrix, temp_mat)
       mat_ctx%composite_outer = temp_mat
-      call MatShellGetContext(temp_mat, level_ctx, ierr)
+
+      ! Point the three shells at the roots
+      ! The coefficients may have been reallocated since the last setup
+      call point_mf_composite_roots(mat_ctx, coefficients)
+
+   end subroutine build_gmres_polynomial_composite_inverse
+
+   ! -------------------------------------------------------------------------------------------------------------------------------
+
+   subroutine point_mf_composite_roots(mat_ctx, coefficients)
+
+      ! Points the context of a two-level composite matshell, and those of its two
+      ! polynomial matshells, at the roots in coefficients (the real and imaginary parts
+      ! of the roots of the inner polynomial in columns 1 and 2, of the outer in 3 and 4)
+      ! This must be called whenever the coefficients are reallocated, otherwise the
+      ! matshells are left pointing at freed memory
+      ! Whether the composite matshell owns the coefficients is set by the caller in
+      ! mat_ctx%own_coefficients, which this doesn't change
+
+      ! ~~~~~~
+      type(mat_ctxtype), intent(inout)                              :: mat_ctx
+      PetscReal, dimension(:, :), target, contiguous, intent(inout) :: coefficients
+
+      type(mat_ctxtype), pointer :: level_ctx => null()
+      integer :: n_inner, n_outer
+      PetscErrorCode :: ierr
+      ! ~~~~~~
+
+      ! Pointer remapping turns the 2D coefficients into the 1D mat_ctx%coefficients
+      ! If the caller sets mat_ctx%own_coefficients, the context reset deallocates
+      ! through this pointer, which frees the whole 2D array
+      mat_ctx%coefficients(1:4*size(coefficients, 1)) => coefficients(:, :)
+
+      ! Each polynomial is only given its own roots, without the padding
+      n_inner = composite_n_roots(coefficients, 1)
+      n_outer = composite_n_roots(coefficients, 3)
+
+      call MatShellGetContext(mat_ctx%composite_inner, level_ctx, ierr)
+      level_ctx%real_roots => coefficients(1:n_inner, 1)
+      level_ctx%imag_roots => coefficients(1:n_inner, 2)
+      level_ctx%coefficients => coefficients(1:n_inner, 1)
+
+      call MatShellGetContext(mat_ctx%composite_outer, level_ctx, ierr)
       level_ctx%real_roots => coefficients(1:n_outer, 3)
       level_ctx%imag_roots => coefficients(1:n_outer, 4)
       level_ctx%coefficients => coefficients(1:n_outer, 3)
 
-   end subroutine build_gmres_polynomial_composite_inverse
+   end subroutine point_mf_composite_roots
 
    ! -------------------------------------------------------------------------------------------------------------------------------
 
