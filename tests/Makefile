@@ -797,11 +797,8 @@ run_tests_no_load_short_serial:
 	 -pc_pflareinv_poly_order 10
 	@echo "Test multiple RHS block solve with a matrix-free Neumann PCPFLAREINV"
 	./adv_1d_multi_rhs -n 1000 -nrhs 5 -pc_pflareinv_matrix_free -pc_pflareinv_type neumann
-	@echo "Test multiple RHS block solve with a two-level composite Newton PCPFLAREINV"
-	./adv_1d_multi_rhs -n 1000 -nrhs 5 -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 7 -pc_pflareinv_composite_outer_order 5
-	@echo "Test multiple RHS block solve with PCAIR with two-level composite smoothers and coarse grid solver"
-	./adv_1d_multi_rhs -n 1000 -nrhs 5 -pc_type air -pc_air_coarsest_inverse_type newton_composite -pc_air_coarsest_poly_order 5 -pc_air_coarsest_composite_outer_order 3 -pc_air_coarsest_matrix_free_polys \
-	 -pc_air_smooth_type fc -pc_air_inverse_type newton_composite -pc_air_z_type lair -pc_air_poly_order 3 -pc_air_composite_outer_order 2 -pc_air_matrix_free_polys
+	@echo "Test multiple RHS block solve with a small two-level composite Newton PCPFLAREINV"
+	./adv_1d_multi_rhs -n 50 -nrhs 2 -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 3 -pc_pflareinv_composite_outer_order 2
 	@echo "Test multiple RHS block solve with PCAIR via PCMatApply"
 	./adv_1d_multi_rhs -n 1000 -nrhs 5 -pc_type air
 	@echo "Test multiple RHS block solve with a matrix-free PCAIR"
@@ -884,18 +881,12 @@ run_tests_no_load_short_serial:
 	./shell_block_apply -n 1000 -nrhs 5 -inverse_type 10
 	@echo "Test the block apply of the matrix-free Neumann matshell directly"
 	./shell_block_apply -n 1000 -nrhs 5 -inverse_type 4
-	@echo "Test the block apply of the matrix-free two-level composite matshell directly"
-	./shell_block_apply -n 1000 -nrhs 5 -inverse_type 11
 #
 	@echo ""
 	@echo "Test PCApplyTranspose with an assembled PCPFLAREINV"
 	$(SKIP_SINGLE) ./pflareinv_apply_transpose
 	@echo "Test PCApplyTranspose with an assembled Arnoldi PCPFLAREINV"
 	./pflareinv_apply_transpose -pc_pflareinv_type arnoldi
-	@echo "Test PCApplyTranspose with a two-level composite Newton PCPFLAREINV, with a rebuild"
-	./pflareinv_apply_transpose -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 7 -pc_pflareinv_composite_outer_order 5 -rebuild
-	@echo "Test a transposed solve with a two-level composite Newton PCPFLAREINV"
-	./pflareinv_apply_transpose -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 7 -pc_pflareinv_composite_outer_order 5 -transpose_solve
 	@echo "Test PCApplyTranspose with an assembled Newton PCPFLAREINV"
 	./pflareinv_apply_transpose -pc_pflareinv_type newton
 	@echo "Test PCApplyTranspose with an assembled Neumann PCPFLAREINV"
@@ -1095,6 +1086,17 @@ run_tests_no_load_serial:
 	@echo "Test PCAIR reuse with a two-level composite F point smoother"
 	./ex6f -m 10 -n 10 -pc_air_inverse_type newton_composite -pc_air_poly_order 3 -pc_air_composite_outer_order 2 -pc_air_matrix_free_polys -pc_air_z_type lair -regen -pc_air_reuse_sparsity -ksp_max_it 5
 	./ex6f -m 10 -n 10 -pc_air_inverse_type newton_composite -pc_air_poly_order 3 -pc_air_composite_outer_order 2 -pc_air_matrix_free_polys -pc_air_z_type lair -regen -pc_air_reuse_sparsity -pc_air_reuse_poly_coeffs -ksp_max_it 5
+	@echo "Test multiple RHS block solve with a two-level composite Newton PCPFLAREINV"
+	./adv_1d_multi_rhs -n 1000 -nrhs 5 -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 7 -pc_pflareinv_composite_outer_order 5
+	@echo "Test multiple RHS block solve with PCAIR with two-level composite smoothers and coarse grid solver"
+	./adv_1d_multi_rhs -n 1000 -nrhs 5 -pc_type air -pc_air_coarsest_inverse_type newton_composite -pc_air_coarsest_poly_order 5 -pc_air_coarsest_composite_outer_order 3 -pc_air_coarsest_matrix_free_polys \
+	 -pc_air_smooth_type fc -pc_air_inverse_type newton_composite -pc_air_z_type lair -pc_air_poly_order 3 -pc_air_composite_outer_order 2 -pc_air_matrix_free_polys
+	@echo "Test the block apply of the matrix-free two-level composite matshell directly"
+	./shell_block_apply -n 1000 -nrhs 5 -inverse_type 11
+	@echo "Test PCApplyTranspose with a two-level composite Newton PCPFLAREINV, with a rebuild"
+	./pflareinv_apply_transpose -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 7 -pc_pflareinv_composite_outer_order 5 -rebuild
+	@echo "Test a transposed solve with a two-level composite Newton PCPFLAREINV"
+	./pflareinv_apply_transpose -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 7 -pc_pflareinv_composite_outer_order 5 -transpose_solve
 	./pflareinv_setcoeffs -pc_pflareinv_type neumann
 	./pflareinv_setcoeffs -pc_pflareinv_type neumann -pc_pflareinv_matrix_free
 	@echo "Test the assembled fixed sparsity polynomial inverses on a matrix with empty rows"
@@ -1729,15 +1731,6 @@ else
 	$(MPIEXEC) -n 2 ./adv_1d_multi_rhs -n 1000 -nrhs 5 -pc_pflareinv_matrix_free
 	@echo "Test multiple RHS block solve with a matrix-free Newton PCPFLAREINV in parallel"
 	$(MPIEXEC) -n 2 ./adv_1d_multi_rhs -n 1000 -nrhs 5 -pc_pflareinv_matrix_free -pc_pflareinv_type newton
-	@echo "Test multiple RHS block solve with a two-level composite PCPFLAREINV in parallel"
-	$(MPIEXEC) -n 2 ./adv_1d_multi_rhs -n 1000 -nrhs 5 -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 7 -pc_pflareinv_composite_outer_order 5
-	@echo "Test multiple RHS block solve with PCAIR with two-level composite smoothers and coarse grid solver in parallel"
-	$(MPIEXEC) -n 2 ./adv_1d_multi_rhs -n 1000 -nrhs 5 -pc_type air -pc_air_coarsest_inverse_type newton_composite -pc_air_coarsest_poly_order 5 -pc_air_coarsest_composite_outer_order 3 -pc_air_coarsest_matrix_free_polys \
-	 -pc_air_smooth_type fc -pc_air_inverse_type newton_composite -pc_air_z_type lair -pc_air_poly_order 3 -pc_air_composite_outer_order 2 -pc_air_matrix_free_polys
-	@echo "Test PCAIR with two-level composite coarse grid solver and C point smoother, coefficients calculated on subcomms, with a view"
-	$(MPIEXEC) -n 4 ./adv_diff_fd -da_grid_x 40 -da_grid_y 40 -pc_type air -ksp_max_it 10 -pc_air_processor_agglom -pc_air_process_eq_limit 50 -pc_air_subcomm -pc_air_coarsest_subcomm \
-	 -pc_air_coarsest_inverse_type newton_composite -pc_air_coarsest_poly_order 5 -pc_air_coarsest_composite_outer_order 3 -pc_air_coarsest_matrix_free_polys \
-	 -pc_air_smooth_type fc -pc_air_c_inverse_type newton_composite -pc_air_c_poly_order 3 -pc_air_c_composite_outer_order 2 -pc_air_matrix_free_polys -ksp_view
 	@echo "Test multiple RHS block solve with PCAIR via PCMatApply in parallel"
 	$(MPIEXEC) -n 2 ./adv_1d_multi_rhs -n 1000 -nrhs 5 -pc_type air
 	@echo "Test multiple RHS block solve with PCAIR on host MATDENSE blocks in parallel"
@@ -1889,6 +1882,15 @@ run_tests_no_load_parallel:
 ifeq ($(PETSC_HAVE_MPIUNI),1)
 	@echo "No-load parallel tests skipped (PETSc configured without MPI)"
 else
+	@echo "Test multiple RHS block solve with a two-level composite PCPFLAREINV in parallel"
+	$(MPIEXEC) -n 2 ./adv_1d_multi_rhs -n 1000 -nrhs 5 -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 7 -pc_pflareinv_composite_outer_order 5
+	@echo "Test multiple RHS block solve with PCAIR with two-level composite smoothers and coarse grid solver in parallel"
+	$(MPIEXEC) -n 2 ./adv_1d_multi_rhs -n 1000 -nrhs 5 -pc_type air -pc_air_coarsest_inverse_type newton_composite -pc_air_coarsest_poly_order 5 -pc_air_coarsest_composite_outer_order 3 -pc_air_coarsest_matrix_free_polys \
+	 -pc_air_smooth_type fc -pc_air_inverse_type newton_composite -pc_air_z_type lair -pc_air_poly_order 3 -pc_air_composite_outer_order 2 -pc_air_matrix_free_polys
+	@echo "Test PCAIR with two-level composite coarse grid solver and C point smoother, coefficients calculated on subcomms, with a view"
+	$(MPIEXEC) -n 4 ./adv_diff_fd -da_grid_x 40 -da_grid_y 40 -pc_type air -ksp_max_it 10 -pc_air_processor_agglom -pc_air_process_eq_limit 50 -pc_air_subcomm -pc_air_coarsest_subcomm \
+	 -pc_air_coarsest_inverse_type newton_composite -pc_air_coarsest_poly_order 5 -pc_air_coarsest_composite_outer_order 3 -pc_air_coarsest_matrix_free_polys \
+	 -pc_air_smooth_type fc -pc_air_c_inverse_type newton_composite -pc_air_c_poly_order 3 -pc_air_c_composite_outer_order 2 -pc_air_matrix_free_polys -ksp_view
 	@echo "Test adaptive Newton GMRES polynomials order 200 keep the leja root order on a diagonal matrix with many more eigenvalues than roots in parallel"
 	$(SKIP_SINGLE) $(MPIEXEC) -n 2 ./diag_poly -pc_pflareinv_type newton_adaptive -pc_pflareinv_matrix_free -pc_pflareinv_poly_order 200 -ksp_type gmres -ksp_gmres_restart 50 -ksp_pc_side right -ksp_norm_type unpreconditioned -ksp_rtol 1e-8 -ksp_max_it 5
 	@echo "Test PCPFLAREINV adaptive newton basis built with an s-step Arnoldi that reaches the noise floor in parallel"
