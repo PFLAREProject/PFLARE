@@ -12,8 +12,7 @@ for earlier changes please see the git history.
 - New `newton_composite` inverse type for PCPFLAREINV: a two-level composite of
   adaptive Newton basis GMRES polynomials, giving a polynomial whose degree is the
   product of `-pc_pflareinv_poly_order` and `-pc_pflareinv_composite_outer_order`
-  while only building Krylov bases of those two sizes; `-ksp_view` and
-  `PCPFLAREINVGetCompositeHeldOut()` report its residual on a held-out vector
+  while only building Krylov bases of those two sizes
 - New `-pc_pflareinv_arnoldi_block_size` and `-pc_air_arnoldi_block_size` (with
   `c_` and `coarsest_` versions): an s-step Arnoldi with every block orthogonalised
   twice, giving far fewer reductions and a more accurate basis at high order,

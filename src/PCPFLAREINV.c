@@ -118,7 +118,6 @@ typedef struct {
    PetscInt   composite_outer_rows, composite_outer_cols;
    // ||c - A M c|| / ||c|| on a random vector c that was not used to build either polynomial
    // Negative until a composite has been set up
-   PetscReal composite_heldout;
 
 } PC_PFLAREINV;
 
@@ -220,7 +219,6 @@ static PetscErrorCode PCPFLAREINVResetComposite_Private(PC_PFLAREINV *inv_data)
    inv_data->composite_outer_coeffs = NULL;
    inv_data->composite_inner_rows = 0; inv_data->composite_inner_cols = 0;
    inv_data->composite_outer_rows = 0; inv_data->composite_outer_cols = 0;
-   inv_data->composite_heldout = -1.0;
    PetscFunctionReturn(PETSC_SUCCESS);
 }
 
@@ -595,7 +593,7 @@ static PetscErrorCode PCPFLAREINVSetArnoldiBlockSize_PFLAREINV(PC pc, PetscInt b
   operator whose degree is the product of the two, built with only the sum of the two orders in Arnoldi steps. Both
   orders are upper limits, as each polynomial chooses its degree adaptively.
 
-.seealso: [](ch_ksp), `PCPFLAREINV`, `PCPFLAREINVGetCompositeOuterOrder()`, `PCPFLAREINVSetPolyOrder()`, `PCPFLAREINVSetType()`, `PCPFLAREINVGetCompositeHeldOut()`
+.seealso: [](ch_ksp), `PCPFLAREINV`, `PCPFLAREINVGetCompositeOuterOrder()`, `PCPFLAREINVSetPolyOrder()`, `PCPFLAREINVSetType()`
 @*/
 PetscErrorCode PCPFLAREINVSetCompositeOuterOrder(PC pc, PetscInt outer_order)
 {
@@ -649,49 +647,6 @@ static PetscErrorCode PCPFLAREINVGetCompositeOuterOrder_PFLAREINV(PC pc, PetscIn
    PetscFunctionBegin;
    inv_data = (PC_PFLAREINV *)pc->data;
    *outer_order = inv_data->composite_outer_order;
-   PetscFunctionReturn(PETSC_SUCCESS);
-}
-
-// ~~~~~~~~~~
-
-/*@
-  PCPFLAREINVGetCompositeHeldOut - Returns the held-out residual of the `PFLAREINV_NEWTON_COMPOSITE` type of `PCPFLAREINV`
-
-  Not Collective
-
-  Input Parameter:
-. pc - the `PCPFLAREINV` preconditioner context
-
-  Output Parameter:
-. heldout - the norm of c - A M c over the norm of c, for a random vector c that was not used to build the inverse M
-
-  Level: intermediate
-
-  Notes:
-  This is computed once in every setup of the composite type, at the cost of one apply of the inverse. It
-  estimates the root mean square of the residual polynomial of the composite over the spectrum. A value that is
-  not well below one says the composite has failed on part of the spectrum, which can happen as the outer
-  polynomial cannot repair an eigenvalue the inner polynomial maps to zero. It is also a way to choose between
-  different pairs of orders, the smallest value being the best.
-
-  It is negative before the setup, and for any other inverse type.
-
-.seealso: [](ch_ksp), `PCPFLAREINV`, `PCPFLAREINVSetCompositeOuterOrder()`, `PCPFLAREINVSetType()`
-@*/
-PetscErrorCode PCPFLAREINVGetCompositeHeldOut(PC pc, PetscReal *heldout)
-{
-   PetscFunctionBegin;
-   PetscUseMethod(pc, "PCPFLAREINVGetCompositeHeldOut_C", (PC, PetscReal *), (pc, heldout));
-   PetscFunctionReturn(PETSC_SUCCESS);
-}
-
-static PetscErrorCode PCPFLAREINVGetCompositeHeldOut_PFLAREINV(PC pc, PetscReal *heldout)
-{
-   PC_PFLAREINV *inv_data;
-
-   PetscFunctionBegin;
-   inv_data = (PC_PFLAREINV *)pc->data;
-   *heldout = inv_data->composite_heldout;
    PetscFunctionReturn(PETSC_SUCCESS);
 }
 
@@ -1214,7 +1169,6 @@ static PetscErrorCode PCDestroy_PFLAREINV_c(PC pc)
    PetscCall(PetscObjectComposeFunction((PetscObject)pc, "PCPFLAREINVGetInverseMat_C", NULL));
    PetscCall(PetscObjectComposeFunction((PetscObject)pc, "PCPFLAREINVSetCompositeOuterOrder_C", NULL));
    PetscCall(PetscObjectComposeFunction((PetscObject)pc, "PCPFLAREINVGetCompositeOuterOrder_C", NULL));
-   PetscCall(PetscObjectComposeFunction((PetscObject)pc, "PCPFLAREINVGetCompositeHeldOut_C", NULL));
    PetscFunctionReturn(PETSC_SUCCESS);
 }
 
@@ -1267,9 +1221,6 @@ static PetscErrorCode PCSetUp_PFLAREINV_Composite_Private(PC pc)
    PFLARECompositeInv *inv;
    PetscInt            local_rows, local_cols, global_rows, global_cols;
    VecType             vtype;
-   Vec                 c, t, u;
-   PetscRandom         rnd;
-   PetscReal           norm_c, norm_r;
 
    PetscFunctionBegin;
    inv_data = (PC_PFLAREINV *)pc->data;
@@ -1332,29 +1283,6 @@ static PetscErrorCode PCSetUp_PFLAREINV_Composite_Private(PC pc)
    PetscCall(MatAssemblyBegin(inv_data->mat_inverse, MAT_FINAL_ASSEMBLY));
    PetscCall(MatAssemblyEnd(inv_data->mat_inverse, MAT_FINAL_ASSEMBLY));
 
-   // ~~~~~~~
-   // The held-out residual ||c - A M c|| / ||c||
-   // c comes from a PetscRandom, so it is independent of the vectors the two polynomials
-   // were built from (which come from our own generator)
-   // ~~~~~~~
-   PetscCall(MatCreateVecs(A, &c, &u));
-   PetscCall(VecDuplicate(c, &t));
-   PetscCall(PetscRandomCreate(comm, &rnd));
-   PetscCall(PetscRandomSetSeed(rnd, 20261128));
-   PetscCall(PetscRandomSeed(rnd));
-   PetscCall(PetscRandomSetInterval(rnd, -1.0, 1.0));
-   PetscCall(VecSetRandom(c, rnd));
-   PetscCall(PetscRandomDestroy(&rnd));
-   PetscCall(MatMult(inv_data->mat_inverse, c, t));
-   PetscCall(MatMult(A, t, u));
-   PetscCall(VecAYPX(u, -1.0, c));
-   PetscCall(VecNorm(c, NORM_2, &norm_c));
-   PetscCall(VecNorm(u, NORM_2, &norm_r));
-   inv_data->composite_heldout = norm_c > 0.0 ? norm_r / norm_c : 0.0;
-   PetscCall(VecDestroy(&c));
-   PetscCall(VecDestroy(&t));
-   PetscCall(VecDestroy(&u));
-   PetscCall(PetscInfo(pc, "composite held-out residual %g\n", (double)inv_data->composite_heldout));
    PetscFunctionReturn(PETSC_SUCCESS);
 }
 
@@ -1559,7 +1487,6 @@ static PetscErrorCode PCView_PFLAREINV_c(PC pc, PetscViewer viewer)
             PetscCall(PFLAREViewNewtonRoots_Private(viewer, "      ", inv_data->composite_inner_coeffs, inv_data->composite_inner_rows, inv_data->composite_inner_cols));
             PetscCall(PetscViewerASCIIPrintf(viewer, "    outer polynomial: \n"));
             PetscCall(PFLAREViewNewtonRoots_Private(viewer, "      ", inv_data->composite_outer_coeffs, inv_data->composite_outer_rows, inv_data->composite_outer_cols));
-            PetscCall(PetscViewerASCIIPrintf(viewer, "    held-out residual %g \n", (double)inv_data->composite_heldout));
          }
          PetscCall(PetscViewerASCIIPrintf(viewer, "  matrix-free inverse \n"));
       }
@@ -1706,7 +1633,6 @@ PETSC_EXTERN PetscErrorCode PCCreate_PFLAREINV(PC pc)
    inv_data->composite_inner_cols   = 0;
    inv_data->composite_outer_rows   = 0;
    inv_data->composite_outer_cols   = 0;
-   inv_data->composite_heldout      = -1.0;
 
    // Set the method functions
    pc->ops->apply               = PCApply_PFLAREINV_c;
@@ -1737,7 +1663,6 @@ PETSC_EXTERN PetscErrorCode PCCreate_PFLAREINV(PC pc)
    PetscCall(PetscObjectComposeFunction((PetscObject)pc, "PCPFLAREINVGetInverseMat_C", PCPFLAREINVGetInverseMat_PFLAREINV));
    PetscCall(PetscObjectComposeFunction((PetscObject)pc, "PCPFLAREINVSetCompositeOuterOrder_C", PCPFLAREINVSetCompositeOuterOrder_PFLAREINV));
    PetscCall(PetscObjectComposeFunction((PetscObject)pc, "PCPFLAREINVGetCompositeOuterOrder_C", PCPFLAREINVGetCompositeOuterOrder_PFLAREINV));
-   PetscCall(PetscObjectComposeFunction((PetscObject)pc, "PCPFLAREINVGetCompositeHeldOut_C", PCPFLAREINVGetCompositeHeldOut_PFLAREINV));
 
    PetscFunctionReturn(PETSC_SUCCESS);
 }

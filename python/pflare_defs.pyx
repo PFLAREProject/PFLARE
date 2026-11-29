@@ -185,7 +185,6 @@ cdef extern:
 	PetscErrorCode PCPFLAREINVGetPolyOrder(PetscPC pc, PetscInt *order)
 	PetscErrorCode PCPFLAREINVGetArnoldiBlockSize(PetscPC pc, PetscInt *block_size)
 	PetscErrorCode PCPFLAREINVGetCompositeOuterOrder(PetscPC pc, PetscInt *outer_order)
-	PetscErrorCode PCPFLAREINVGetCompositeHeldOut(PetscPC pc, PetscReal *heldout)
 	PetscErrorCode PCPFLAREINVGetSparsityOrder(PetscPC pc, PetscInt *order)
 	PetscErrorCode PCPFLAREINVGetType(PetscPC pc, int *pflare_type)
 	PetscErrorCode PCPFLAREINVGetMatrixFree(PetscPC pc, PetscBool *flag)
@@ -874,11 +873,6 @@ cpdef int pcpflareinv_get_composite_outer_order(PC pc):
 	cdef PetscInt result = 0
 	CHKERR(PCPFLAREINVGetCompositeOuterOrder(pc.pc, &result))
 	return <int>result
-
-cpdef double pcpflareinv_get_composite_heldout(PC pc):
-	cdef PetscReal result = 0
-	CHKERR(PCPFLAREINVGetCompositeHeldOut(pc.pc, &result))
-	return <double>result
 
 cpdef pcpflareinv_set_composite_outer_order(PC pc, int outer_order):
 	CHKERR(PCPFLAREINVSetCompositeOuterOrder(pc.pc, <PetscInt>outer_order))

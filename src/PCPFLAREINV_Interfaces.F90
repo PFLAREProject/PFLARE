@@ -45,14 +45,6 @@ module pcpflareinv_interfaces
          PetscInt        :: b
          PetscErrorCode  :: PCPFLAREINVGetCompositeOuterOrder_mine
       end function PCPFLAREINVGetCompositeOuterOrder_mine 
-      function PCPFLAREINVGetCompositeHeldOut_mine(A_array,b) &
-         bind(c, name="PCPFLAREINVGetCompositeHeldOut")
-         use iso_c_binding
-#include "finclude/pflare_types.h"
-         integer(c_long_long), value            :: A_array
-         PetscReal        :: b
-         PetscErrorCode  :: PCPFLAREINVGetCompositeHeldOut_mine
-      end function PCPFLAREINVGetCompositeHeldOut_mine 
    end interface
    
    interface 
@@ -270,23 +262,6 @@ module pcpflareinv_interfaces
       ierr = PCPFLAREINVGetCompositeOuterOrder_mine(pc_ptr, outer_order)
 
    end subroutine PCPFLAREINVGetCompositeOuterOrder    
-
-! -------------------------------------------------------------------------------------------------------------------------------
-
-   subroutine PCPFLAREINVGetCompositeHeldOut(pc, heldout, ierr)
-
-      ! ~~~~~~~~~~
-      type(tPC), intent(in)         :: pc
-      PetscReal, intent(inout)       :: heldout
-      PetscErrorCode, intent(inout) :: ierr
-
-      integer(c_long_long) :: pc_ptr
-      ! ~~~~~~~~~~
-
-      pc_ptr= pc%v
-      ierr = PCPFLAREINVGetCompositeHeldOut_mine(pc_ptr, heldout)
-
-   end subroutine PCPFLAREINVGetCompositeHeldOut    
 
 ! -------------------------------------------------------------------------------------------------------------------------------
 

@@ -132,7 +132,6 @@ PETSC_EXTERN void remove_from_sparse_match(Mat, Mat, int, int, PetscReal);
 PETSC_EXTERN PetscErrorCode PCPFLAREINVGetPolyOrder(PC, PetscInt *);
 PETSC_EXTERN PetscErrorCode PCPFLAREINVGetArnoldiBlockSize(PC, PetscInt *);
 PETSC_EXTERN PetscErrorCode PCPFLAREINVGetCompositeOuterOrder(PC, PetscInt *);
-PETSC_EXTERN PetscErrorCode PCPFLAREINVGetCompositeHeldOut(PC, PetscReal *);
 PETSC_EXTERN PetscErrorCode PCPFLAREINVGetSparsityOrder(PC, PetscInt *);
 PETSC_EXTERN PetscErrorCode PCPFLAREINVGetType(PC, PCPFLAREINVType *);
 PETSC_EXTERN PetscErrorCode PCPFLAREINVGetMatrixFree(PC, PetscBool *);

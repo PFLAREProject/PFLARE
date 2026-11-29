@@ -102,18 +102,15 @@ check('poly_order',  pflare.pcpflareinv_get_poly_order(pc),  10)
 check('arnoldi_block_size', pflare.pcpflareinv_get_arnoldi_block_size(pc), 4)
 check('matrix_free', pflare.pcpflareinv_get_matrix_free(pc), True)
 
-# The two-level composite: its outer order, and the held-out residual it reports after a setup
+# The two-level composite: its outer order
 check('composite_outer_order_default', pflare.pcpflareinv_get_composite_outer_order(pc), 4)
-check('composite_heldout_unset', pflare.pcpflareinv_get_composite_heldout(pc) < 0, True)
 pflare.pcpflareinv_set_type(pc, pflare.PFLAREINV_NEWTON_COMPOSITE)
 pflare.pcpflareinv_set_poly_order(pc, 5)
 pflare.pcpflareinv_set_composite_outer_order(pc, 3)
 pc.setUp()
 check('composite_outer_order', pflare.pcpflareinv_get_composite_outer_order(pc), 3)
-check('composite_heldout_set', pflare.pcpflareinv_get_composite_heldout(pc) >= 0.0, True)
 pflare.pcpflareinv_set_type(pc, pflare.PFLAREINV_NEWTON)
 pflare.pcpflareinv_set_poly_order(pc, 10)
-check('composite_heldout_reset', pflare.pcpflareinv_get_composite_heldout(pc) < 0, True)
 
 # Round-trip a selection of other options
 pflare.pcpflareinv_set_type(pc, pflare.PFLAREINV_ARNOLDI)

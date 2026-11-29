@@ -181,7 +181,6 @@ pcair_set_poly_coeffs                  = pflare_defs.pcair_set_poly_coeffs
 pcpflareinv_get_poly_order         = pflare_defs.pcpflareinv_get_poly_order
 pcpflareinv_get_arnoldi_block_size = pflare_defs.pcpflareinv_get_arnoldi_block_size
 pcpflareinv_get_composite_outer_order = pflare_defs.pcpflareinv_get_composite_outer_order
-pcpflareinv_get_composite_heldout  = pflare_defs.pcpflareinv_get_composite_heldout
 pcpflareinv_get_sparsity_order     = pflare_defs.pcpflareinv_get_sparsity_order
 pcpflareinv_get_type               = pflare_defs.pcpflareinv_get_type
 pcpflareinv_get_matrix_free        = pflare_defs.pcpflareinv_get_matrix_free
