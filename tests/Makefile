@@ -877,6 +877,8 @@ run_tests_no_load_short_serial:
 	./shell_block_apply -n 1000 -nrhs 5 -inverse_type 10
 	@echo "Test the block apply of the matrix-free Neumann matshell directly"
 	./shell_block_apply -n 1000 -nrhs 5 -inverse_type 4
+	@echo "Test the block apply of the matrix-free two-level composite matshell directly"
+	./shell_block_apply -n 1000 -nrhs 5 -inverse_type 11
 #
 	@echo ""
 	@echo "Test PCApplyTranspose with an assembled PCPFLAREINV"
@@ -1070,6 +1072,7 @@ run_tests_no_load_serial:
 	./pflareinv_setcoeffs -pc_pflareinv_type arnoldi -pc_pflareinv_matrix_free
 	./pflareinv_setcoeffs -pc_pflareinv_type newton
 	./pflareinv_setcoeffs -pc_pflareinv_type newton -pc_pflareinv_matrix_free
+	./pflareinv_setcoeffs -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 5
 	./pflareinv_setcoeffs -pc_pflareinv_type neumann
 	./pflareinv_setcoeffs -pc_pflareinv_type neumann -pc_pflareinv_matrix_free
 	@echo "Test the assembled fixed sparsity polynomial inverses on a matrix with empty rows"

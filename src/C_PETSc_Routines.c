@@ -588,3 +588,181 @@ PETSC_INTERN PetscErrorCode vec_create_sized_device_c(Mat *A, PetscInt n, PetscI
    PetscCall(VecSetType(*v, vtype));
    PetscFunctionReturn(PETSC_SUCCESS);
 }
+
+// ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+// The preconditioned operator B = A q1(A) of the two-level composite polynomial
+// (PFLAREINV_NEWTON_COMPOSITE), where inner is the matshell that applies q1(A)
+// This is a matshell built in C and not Fortran as it needs a product with a dense matrix,
+// B X, for the block (multiple rhs) apply of the outer polynomial q2(B), and
+// MatShellSetMatProductOperation has no Fortran interface
+// The mats are borrowed, the shell owns nothing but its scratch
+// ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+// Defined in C_Fortran_Bindings.F90
+PETSC_EXTERN void pflareinv_shell_block_matapply_c(Mat *mat, Mat *X, Mat *Y, int *applied);
+
+typedef struct {
+   Mat A, inner;
+   Vec work;
+   // Dense scratch for the block product: W = q1(A) X and AW = A W, with the product
+   // AW = A * W left attached so repeat products only run its numeric phase
+   Mat W, AW;
+   // Whether there is a product of A with a dense matrix, and the A it was set up with
+   PetscBool AW_product;
+   Mat       AW_A;
+} PFLARECompositeOp;
+
+// y = A q1(A) x
+static PetscErrorCode MatMult_PFLARECompositeOp(Mat mat, Vec x, Vec y)
+{
+   PFLARECompositeOp *op;
+   PetscFunctionBegin;
+   PetscCall(MatShellGetContext(mat, &op));
+   PetscCall(MatMult(op->inner, x, op->work));
+   PetscCall(MatMult(op->A, op->work, y));
+   PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+// y = (A q1(A))^T x = q1(A)^T A^T x
+static PetscErrorCode MatMultTranspose_PFLARECompositeOp(Mat mat, Vec x, Vec y)
+{
+   PFLARECompositeOp *op;
+   PetscFunctionBegin;
+   PetscCall(MatShellGetContext(mat, &op));
+   PetscCall(MatMultTranspose(op->A, x, op->work));
+   PetscCall(MatMultTranspose(op->inner, op->work, y));
+   PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+static PetscErrorCode PFLARECompositeOpResetBlock_Private(PFLARECompositeOp *op)
+{
+   PetscFunctionBegin;
+   // AW's product holds references to A and W, and nothing refers back to AW
+   PetscCall(MatDestroy(&op->AW));
+   PetscCall(MatDestroy(&op->W));
+   op->AW_product = PETSC_FALSE;
+   op->AW_A       = NULL;
+   PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+// Y = mat X column by column, for when there is no block product
+static PetscErrorCode PFLAREMatMultColumns_Private(Mat mat, Mat X, Mat Y)
+{
+   PetscInt n_cols, j;
+   Vec cx, cy;
+   PetscFunctionBegin;
+   PetscCall(MatGetSize(X, NULL, &n_cols));
+   for (j = 0; j < n_cols; j++) {
+      PetscCall(MatDenseGetColumnVecRead(X, j, &cx));
+      PetscCall(MatDenseGetColumnVecWrite(Y, j, &cy));
+      PetscCall(MatMult(mat, cx, cy));
+      PetscCall(MatDenseRestoreColumnVecWrite(Y, j, &cy));
+      PetscCall(MatDenseRestoreColumnVecRead(X, j, &cx));
+   }
+   PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+// C = B X = A q1(A) X for dense X, C - the numeric phase of the shell's product
+// q1(A) X is a block apply of the inner polynomial and A W a real sparse-dense product
+static PetscErrorCode MatProductNumeric_PFLARECompositeOp_Dense(Mat mat, Mat X, Mat C, void *ctx)
+{
+   PFLARECompositeOp *op;
+   int applied = 0;
+
+   PetscFunctionBegin;
+   (void)ctx;
+   PetscCall(MatShellGetContext(mat, &op));
+
+   // The scratch has to match the block we've been given, and the product the A we have now
+   if (op->W) {
+      PetscBool same_type;
+      PetscInt  w_m, w_n, w_M, w_N, x_m, x_n, x_M, x_N;
+      PetscCall(PetscObjectTypeCompare((PetscObject)op->W, ((PetscObject)X)->type_name, &same_type));
+      PetscCall(MatGetLocalSize(op->W, &w_m, &w_n));
+      PetscCall(MatGetLocalSize(X, &x_m, &x_n));
+      PetscCall(MatGetSize(op->W, &w_M, &w_N));
+      PetscCall(MatGetSize(X, &x_M, &x_N));
+      if (!same_type || w_m != x_m || w_n != x_n || w_M != x_M || w_N != x_N || op->AW_A != op->A) PetscCall(PFLARECompositeOpResetBlock_Private(op));
+   }
+   if (!op->W) {
+      PetscCall(MatDuplicate(X, MAT_DO_NOT_COPY_VALUES, &op->W));
+      PetscCall(MatDuplicate(X, MAT_DO_NOT_COPY_VALUES, &op->AW));
+      PetscCall(MatProductCreateWithMat(op->A, op->W, NULL, op->AW));
+      PetscCall(MatProductSetType(op->AW, MATPRODUCT_AB));
+      PetscCall(MatProductSetFromOptions(op->AW));
+      // A could be the user's own matshell, with no product
+      PetscCall(MatHasOperation(op->AW, MATOP_PRODUCTSYMBOLIC, &op->AW_product));
+      if (op->AW_product) PetscCall(MatProductSymbolic(op->AW));
+      else PetscCall(MatProductClear(op->AW));
+      op->AW_A = op->A;
+   }
+
+   // W = q1(A) X
+   pflareinv_shell_block_matapply_c(&(op->inner), &X, &(op->W), &applied);
+   if (!applied) PetscCall(PFLAREMatMultColumns_Private(op->inner, X, op->W));
+
+   // C = A W
+   if (op->AW_product) {
+      PetscCall(MatProductNumeric(op->AW));
+      PetscCall(MatCopy(op->AW, C, SAME_NONZERO_PATTERN));
+   } else {
+      PetscCall(PFLAREMatMultColumns_Private(op->A, op->W, C));
+   }
+   PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+// Creates the matshell B = A q1(A), with inner the matshell that applies q1(A)
+PETSC_INTERN PetscErrorCode pflare_composite_op_create_c(Mat *A, Mat *inner, Mat *B)
+{
+   PFLARECompositeOp *op;
+   MPI_Comm           comm;
+   PetscInt           m, n, M, N, i;
+   VecType            vtype;
+   const char *const  dense_types[] = {MATSEQDENSE, MATMPIDENSE, MATSEQDENSECUDA, MATMPIDENSECUDA, MATSEQDENSEHIP, MATMPIDENSEHIP};
+
+   PetscFunctionBegin;
+   PetscCall(PetscObjectGetComm((PetscObject)(*A), &comm));
+   PetscCall(MatGetLocalSize(*A, &m, &n));
+   PetscCall(MatGetSize(*A, &M, &N));
+   PetscCall(PetscNew(&op));
+   op->A     = *A;
+   op->inner = *inner;
+   PetscCall(mat_create_vec_device_c(A, 0, &op->work));
+   PetscCall(MatCreateShell(comm, m, n, M, N, op, B));
+   PetscCall(MatShellSetOperation(*B, MATOP_MULT, (PetscErrorCodeFn *)MatMult_PFLARECompositeOp));
+   PetscCall(MatShellSetOperation(*B, MATOP_MULT_TRANSPOSE, (PetscErrorCodeFn *)MatMultTranspose_PFLARECompositeOp));
+   for (i = 0; i < (PetscInt)(sizeof(dense_types) / sizeof(dense_types[0])); i++) {
+      PetscCall(MatShellSetMatProductOperation(*B, MATPRODUCT_AB, NULL, MatProductNumeric_PFLARECompositeOp_Dense, NULL, dense_types[i], NULL));
+   }
+   // The shell doesn't know about gpus, so tell it the type of vector to create
+   PetscCall(MatGetVecType(*A, &vtype));
+   PetscCall(MatShellSetVecType(*B, vtype));
+   PetscCall(MatAssemblyBegin(*B, MAT_FINAL_ASSEMBLY));
+   PetscCall(MatAssemblyEnd(*B, MAT_FINAL_ASSEMBLY));
+   PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+// Points the matshell B = A q1(A) at a different A and/or inner polynomial
+PETSC_INTERN PetscErrorCode pflare_composite_op_set_mats_c(Mat *B, Mat *A, Mat *inner)
+{
+   PFLARECompositeOp *op;
+   PetscFunctionBegin;
+   PetscCall(MatShellGetContext(*B, &op));
+   op->A     = *A;
+   op->inner = *inner;
+   PetscFunctionReturn(PETSC_SUCCESS);
+}
+
+// Destroys the matshell B = A q1(A) and its scratch
+PETSC_INTERN PetscErrorCode pflare_composite_op_destroy_c(Mat *B)
+{
+   PFLARECompositeOp *op;
+   PetscFunctionBegin;
+   if (!*B) PetscFunctionReturn(PETSC_SUCCESS);
+   PetscCall(MatShellGetContext(*B, &op));
+   PetscCall(PFLARECompositeOpResetBlock_Private(op));
+   PetscCall(VecDestroy(&op->work));
+   PetscCall(PetscFree(op));
+   PetscCall(MatDestroy(B));
+   PetscFunctionReturn(PETSC_SUCCESS);
+}

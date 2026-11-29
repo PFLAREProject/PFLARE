@@ -42,7 +42,7 @@ PETSC_EXTERN void reset_inverse_mat_c(Mat *mat);
 //   *coeffs_ptr != NULL on entry  -> reuse: existing coefficients used, polynomial step skipped
 PETSC_EXTERN void calculate_and_build_approximate_inverse_c(Mat *input_mat, PetscInt inverse_type, PetscInt order, \
                      PetscInt sparsity_order, PetscInt matrix_free_int, PetscInt diag_scale_polys_int, \
-                     PetscInt subcomm_int, PetscInt arnoldi_block_size, \
+                     PetscInt subcomm_int, PetscInt arnoldi_block_size, PetscInt composite_outer_order, \
                      PetscReal **coeffs_ptr, PetscInt *row_size, PetscInt *col_size, \
                      Mat *inv_matrix);
 PETSC_EXTERN void pflareinv_shell_block_matapply_c(Mat *mat, Mat *X, Mat *Y, int *applied);
@@ -152,8 +152,9 @@ static PetscErrorCode RunMode(Mat A, PetscInt inverse_type, PetscInt poly_order,
   PetscCall(MatGetLocalSize(A, &local_size, NULL));
 
   // Build the matshell. matrix_free = 1, sparsity order is unused matrix-free,
-  // no subcomm, the ordinary Arnoldi. inv_shell must be NULL on entry so a fresh one is built.
-  calculate_and_build_approximate_inverse_c(&A, inverse_type, poly_order, 1, 1, diag_scale, 0, 0, \
+  // no subcomm, the ordinary Arnoldi, an outer order of 3 for the two-level composite.
+  // inv_shell must be NULL on entry so a fresh one is built.
+  calculate_and_build_approximate_inverse_c(&A, inverse_type, poly_order, 1, 1, diag_scale, 0, 0, 3, \
                                             &coeffs, &coeff_rows, &coeff_cols, &inv_shell);
 
   // Dense blocks of rhs and solutions, taking the vector type from A so a device
@@ -241,7 +242,8 @@ int main(int argc, char **args)
   // NB - the Neumann polynomial (-inverse_type 4) is intrinsically diagonally scaled,
   // it is q(I - D^-1 A) D^-1 and its builder ignores the diagonal scaling flag, so for
   // it the two calls here build the identical matshell and just test it twice
-  PetscCall(RunMode(A, inverse_type, poly_order, nrhs, 1, check_tol, "Diagonally scaled polynomial"));
+  // The two-level composite (-inverse_type 11) has no diagonally scaled form
+  if (inverse_type != PFLAREINV_NEWTON_COMPOSITE) PetscCall(RunMode(A, inverse_type, poly_order, nrhs, 1, check_tol, "Diagonally scaled polynomial"));
 
   PetscCall(MatDestroy(&A));
   PetscCall(PetscFinalize());

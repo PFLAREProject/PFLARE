@@ -1188,7 +1188,60 @@ module gmres_poly_apply
 
 ! -------------------------------------------------------------------------------------------------------------------------------
 
-   subroutine shell_poly_block_apply(shell_mat, x_mat, y_mat, block_applied)
+   subroutine petsc_matvec_composite_mf(mat, x, y)
+
+      ! Applies the two-level composite polynomial matrix-free as an inverse
+      ! y = q1(A) q2(B) x, with B = A q1(A)
+
+      ! ~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+      ! Input
+      type(tMat), intent(in)    :: mat
+      type(tVec) :: x
+      type(tVec) :: y
+
+      ! Local
+      PetscErrorCode :: ierr
+      type(mat_ctxtype), pointer :: mat_ctx => null()
+
+      ! ~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+      call MatShellGetContext(mat, mat_ctx, ierr)
+      call MatMult(mat_ctx%composite_outer, x, mat_ctx%mf_temp_vec(MF_VEC_TEMP), ierr)
+      call MatMult(mat_ctx%composite_inner, mat_ctx%mf_temp_vec(MF_VEC_TEMP), y, ierr)
+
+   end subroutine petsc_matvec_composite_mf
+
+! -------------------------------------------------------------------------------------------------------------------------------
+
+   subroutine petsc_matvec_composite_transpose_mf(mat, x, y)
+
+      ! Applies the transpose of the two-level composite polynomial
+      ! y = (q1(A) q2(B))^T x = q2(B)^T q1(A)^T x
+      ! The two polynomial shells each know how to apply their own transpose
+
+      ! ~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+      ! Input
+      type(tMat), intent(in)    :: mat
+      type(tVec) :: x
+      type(tVec) :: y
+
+      ! Local
+      PetscErrorCode :: ierr
+      type(mat_ctxtype), pointer :: mat_ctx => null()
+
+      ! ~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+      call MatShellGetContext(mat, mat_ctx, ierr)
+      call MatMultTranspose(mat_ctx%composite_inner, x, mat_ctx%mf_temp_vec(MF_VEC_TEMP), ierr)
+      call MatMultTranspose(mat_ctx%composite_outer, mat_ctx%mf_temp_vec(MF_VEC_TEMP), y, ierr)
+
+   end subroutine petsc_matvec_composite_transpose_mf
+
+! -------------------------------------------------------------------------------------------------------------------------------
+
+   recursive subroutine shell_poly_block_apply(shell_mat, x_mat, y_mat, block_applied)
 
       ! Applies one of the matrix-free gmres polynomial inverses to a block of
       ! right hand sides, x_mat, ie the multiple rhs version of the matvecs
@@ -1226,11 +1279,30 @@ module gmres_poly_apply
       ! kernel_recip is left null in the unscaled case
       type(tMat) :: kernel_x, temp_mat
       type(tVec) :: kernel_recip, temp_vec
+      type(tMat) :: composite_inner, composite_outer, composite_temp
 
       ! ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
       block_applied = .FALSE.
       call MatShellGetContext(shell_mat, mat_ctx, ierr)
+
+      ! ~~~~~~~~~~~~
+      ! The two-level composite, Y = q1(A) q2(B) X, is two block applies
+      ! The products with B inside the outer one are a block apply of q1(A) and a
+      ! real product with A (see pflare_composite_op_create_c)
+      ! mat_ctx is a saved pointer (it has an initialiser), so the recursive calls
+      ! change what it points at - take what we need from it first
+      ! ~~~~~~~~~~~~
+      if (mat_ctx%is_composite) then
+         call ensure_block_temp_mats(mat_ctx, x_mat, 1, ierr)
+         composite_inner = mat_ctx%composite_inner
+         composite_outer = mat_ctx%composite_outer
+         composite_temp  = mat_ctx%mf_temp_mat(MF_MAT_TEMP)
+         call shell_poly_block_apply(composite_outer, x_mat, composite_temp, block_applied)
+         if (.NOT. block_applied) return
+         call shell_poly_block_apply(composite_inner, composite_temp, y_mat, block_applied)
+         return
+      end if
 
       ! Are we applying q(D^-1 A) D^-1 rather than just q(A)?
       temp_mat = mat_ctx%mat_scaled

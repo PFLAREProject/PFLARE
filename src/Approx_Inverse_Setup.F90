@@ -4,7 +4,7 @@ module approx_inverse_setup
    use tsqr, only: tsqr_buffers
    use pflare_parameters, only: &
          PFLAREINV_POWER, PFLAREINV_ARNOLDI, PFLAREINV_NEWTON, PFLAREINV_NEWTON_NO_EXTRA, &
-         PFLAREINV_NEWTON_ADAPTIVE, &
+         PFLAREINV_NEWTON_ADAPTIVE, PFLAREINV_NEWTON_COMPOSITE, &
          PFLAREINV_NEUMANN, PFLAREINV_WJACOBI, PFLAREINV_JACOBI, PFLAREINV_L1JACOBI, &
          PFLAREINV_SAI, PFLAREINV_ISAI, AIR_Z_PRODUCT, &
          MF_VEC_DIAG, MF_VEC_TEMP, MF_VEC_RHS, MF_VEC_TEMP_TWO, MF_VEC_TEMP_THREE
@@ -12,7 +12,11 @@ module approx_inverse_setup
          start_gmres_polynomial_coefficients_power, &
          calculate_gmres_polynomial_coefficients_arnoldi, &
          build_gmres_polynomial_inverse
-   use gmres_poly_apply, only: petsc_matvec_da_poly_mf, destroy_transpose_mat
+   use gmres_poly_apply, only: petsc_matvec_da_poly_mf, destroy_transpose_mat, &
+         petsc_matvec_poly_newton_mf, petsc_matvec_poly_transpose_mf, &
+         petsc_matvec_composite_mf, petsc_matvec_composite_transpose_mf
+   use c_petsc_interfaces, only: pflare_composite_op_create_c, pflare_composite_op_set_mats_c, &
+         pflare_composite_op_destroy_c
    use gmres_poly_newton, only: &
          build_gmres_polynomial_newton_inverse, &
          calculate_gmres_polynomial_roots_newton, &
@@ -36,7 +40,7 @@ module approx_inverse_setup
    subroutine calculate_and_build_approximate_inverse(matrix, inverse_type, &
                   poly_order, inverse_sparsity_order, &
                   matrix_free, diag_scale_polys, subcomm, &
-                  inv_matrix, coefficients, arnoldi_block_size)
+                  inv_matrix, coefficients, arnoldi_block_size, composite_outer_order)
 
       ! Builds an approximate inverse
       ! inverse_type:
@@ -45,12 +49,15 @@ module approx_inverse_setup
       ! PFLAREINV_NEWTON - GMRES polynomial with the newton basis with extra roots for stability - can only be used matrix-free atm      
       ! PFLAREINV_NEWTON_NO_EXTRA - GMRES polynomial with the newton basis with no extra roots - can only be used matrix-free atm      
       ! PFLAREINV_NEWTON_ADAPTIVE - GMRES polynomial with the newton basis, with the degree and the extra roots chosen adaptively
+      ! PFLAREINV_NEWTON_COMPOSITE - Two-level composite of adaptive newton polynomials, q1(A) q2(A q1(A)), with q1
+      !   of order poly_order and q2 of order composite_outer_order - can only be used matrix-free
       ! PFLAREINV_NEUMANN - Neumann polynomial
       ! PFLAREINV_SAI - SAI
       ! PFLAREINV_ISAI - Incomplete SAI (ie a restricted additive schwartz)
       ! PFLAREINV_WJACOBI - Weighted Jacobi with weight 4 / ( 3 * || D^(-1/2) * A * D^(-1/2) ||_inf )
       ! PFLAREINV_JACOBI - Unweighted Jacobi
       ! PFLAREINV_L1JACOBI - l1 Jacobi with inverse sign(a_ii) / sum_j |a_ij|
+      ! composite_outer_order (optional) - the order of the outer polynomial of the composite type
       ! arnoldi_block_size (optional) - for the Newton basis types, the number of Krylov vectors the
       !   Arnoldi builds at a time (an s-step Arnoldi); zero or absent is the ordinary Arnoldi
       ! This is just a wrapper around the start and finish routines below
@@ -86,7 +93,7 @@ module approx_inverse_setup
       ! contiguous it creates a temporary copy which then disappears and
       ! we segfault when trying to apply mf
       PetscReal, dimension(:, :), contiguous, pointer, optional, intent(inout) :: coefficients
-      integer, intent(in), optional                                 :: arnoldi_block_size
+      integer, intent(in), optional                                 :: arnoldi_block_size, composite_outer_order
 
       type(tsqr_buffers)                           :: buffers
       PetscReal, dimension(:, :), contiguous, pointer   :: work_coefficients
@@ -208,9 +215,12 @@ module approx_inverse_setup
          heap_allocated = poly_type .AND. (matrix_free .OR. poly_order_eff /= poly_order .OR. &
                           (present(coefficients) .AND. .NOT. coefficients_supplied) .OR. &
                           inverse_type == PFLAREINV_NEWTON .OR. inverse_type == PFLAREINV_NEWTON_NO_EXTRA .OR. &
-                          inverse_type == PFLAREINV_NEWTON_ADAPTIVE)
+                          inverse_type == PFLAREINV_NEWTON_ADAPTIVE .OR. inverse_type == PFLAREINV_NEWTON_COMPOSITE)
          if (heap_allocated) then
-            if (inverse_type == PFLAREINV_NEWTON .OR. inverse_type == PFLAREINV_NEWTON_NO_EXTRA .OR. &
+            if (inverse_type == PFLAREINV_NEWTON_COMPOSITE) then
+               ! The roots of the two polynomials, real and imaginary parts of each
+               allocate(work_coefficients(poly_order_eff + 1, 4))
+            else if (inverse_type == PFLAREINV_NEWTON .OR. inverse_type == PFLAREINV_NEWTON_NO_EXTRA .OR. &
             inverse_type == PFLAREINV_NEWTON_ADAPTIVE) then
                ! Newton basis needs storage for real and imaginary roots
                allocate(work_coefficients(poly_order_eff + 1, 2))
@@ -224,7 +234,7 @@ module approx_inverse_setup
          ! Start the calculation
          call start_approximate_inverse(matrix, inverse_type, &
                      poly_order_eff, diag_scale_polys, &
-                     buffers, work_coefficients, arnoldi_block_size)
+                     buffers, work_coefficients, arnoldi_block_size, composite_outer_order)
          ! Finish it
          call finish_approximate_inverse(matrix, inverse_type, &
                      poly_order_eff, inverse_sparsity_order_eff, &
@@ -278,6 +288,7 @@ module approx_inverse_setup
                                    inverse_type == PFLAREINV_NEWTON .OR. &
                                    inverse_type == PFLAREINV_NEWTON_NO_EXTRA .OR. &
                                    inverse_type == PFLAREINV_NEWTON_ADAPTIVE .OR. &
+                                   inverse_type == PFLAREINV_NEWTON_COMPOSITE .OR. &
                                    inverse_type == PFLAREINV_NEUMANN
 
    end function inverse_type_is_polynomial
@@ -285,13 +296,14 @@ module approx_inverse_setup
 ! -------------------------------------------------------------------------------------------------------------------------------
 
    subroutine start_approximate_inverse(matrix, inverse_type, poly_order, diag_scale_polys, &
-                  buffers, coefficients, arnoldi_block_size)
+                  buffers, coefficients, arnoldi_block_size, composite_outer_order)
 
       ! Starts the assembly of an approximate inverse
       ! We have different types of inverses we can use
       ! Have to call finish_approximate_inverse before it can be used
       ! arnoldi_block_size (optional) is the block size of the s-step Arnoldi of the Newton
       ! basis types, with zero or absent the ordinary Arnoldi
+      ! composite_outer_order (optional) is the order of the outer polynomial of the composite type
 
       ! ~~~~~~
       type(tMat), intent(in)                             :: matrix
@@ -299,7 +311,7 @@ module approx_inverse_setup
       logical, intent(in)                                :: diag_scale_polys
       type(tsqr_buffers), intent(inout)                  :: buffers 
       PetscReal, dimension(:, :), pointer, intent(inout) :: coefficients
-      integer, intent(in), optional                      :: arnoldi_block_size
+      integer, intent(in), optional                      :: arnoldi_block_size, composite_outer_order
 
       PetscErrorCode :: ierr
       MPIU_Comm :: MPI_COMM_MATRIX, MPI_COMM_BUFFERS_MATRIX
@@ -434,6 +446,22 @@ module approx_inverse_setup
             ! Does lots of reductions in parallel
             call calculate_gmres_polynomial_roots_newton(mat_ctx_da%mat_scaled, poly_order, NEWTON_ROOTS_ADAPTIVE, coefficients, &
                      arnoldi_block_size)
+
+         ! Two-level composite of adaptive newton polynomials - Can only use matrix-free
+         else if (inverse_type == PFLAREINV_NEWTON_COMPOSITE) then
+
+            if (diag_scale_polys) then
+               print *, "The newton_composite inverse type cannot be diagonally scaled"
+               call MPI_Abort(MPI_COMM_WORLD, MPI_ERR_OTHER, errorcode)
+            end if
+            if (.NOT. present(composite_outer_order)) then
+               print *, "The newton_composite inverse type needs the order of its outer polynomial"
+               call MPI_Abort(MPI_COMM_WORLD, MPI_ERR_OTHER, errorcode)
+            end if
+
+            ! Does lots of reductions in parallel, for each of the two polynomials
+            call calculate_gmres_polynomial_roots_composite(mat_ctx_da%mat_scaled, poly_order, composite_outer_order, &
+                     coefficients, arnoldi_block_size)
          end if
 
          ! Destroy the shell matrix
@@ -560,6 +588,12 @@ module approx_inverse_setup
                            inverse_sparsity_order, matrix_free, diag_scale_polys, reuse_mat, reuse_submatrices, &
                            inv_matrix)         
 
+      ! Two-level composite of adaptive newton polynomials
+      else if (inverse_type == PFLAREINV_NEWTON_COMPOSITE) then
+
+         call build_gmres_polynomial_composite_inverse(matrix, coefficients, &
+                           matrix_free, diag_scale_polys, inv_matrix)
+
       ! Neumann polynomial
       else if (inverse_type == PFLAREINV_NEUMANN) then
 
@@ -613,12 +647,13 @@ module approx_inverse_setup
    
    ! -------------------------------------------------------------------------------------------------------------------------------
 
-   subroutine reset_inverse_mat(matrix)
+   recursive subroutine reset_inverse_mat(matrix)
 
       ! Resets the matrix
 
       ! ~~~~~~
       type(tMat), intent(inout) :: matrix
+      type(tMat) :: composite_inner, composite_op, composite_outer
 
       PetscErrorCode :: ierr
       integer :: i_loc
@@ -634,6 +669,23 @@ module approx_inverse_setup
          ! A raw shell (an assembled inverse kept as device data) cleans up after itself
          if (mat_type==MATSHELL .AND. .NOT. is_raw_shell(matrix)) then
             call MatShellGetContext(matrix, mat_ctx, ierr)
+
+            ! The two-level composite owns three more shells
+            ! The outer polynomial applies B, so it goes before B, and B applies the inner polynomial
+            ! mat_ctx is a saved pointer (it has an initialiser), so the recursive calls
+            ! change what it points at and we have to get it again afterwards
+            if (mat_ctx%is_composite) then
+               composite_inner = mat_ctx%composite_inner
+               composite_op    = mat_ctx%composite_op
+               composite_outer = mat_ctx%composite_outer
+               call reset_inverse_mat(composite_outer)
+               if (.NOT. PetscObjectIsNull(composite_op)) then
+                  ierr = pflare_composite_op_destroy_c(composite_op%v)
+               end if
+               call reset_inverse_mat(composite_inner)
+               call MatShellGetContext(matrix, mat_ctx, ierr)
+            end if
+
             if (mat_ctx%own_coefficients) then
                deallocate(mat_ctx%coefficients)
                mat_ctx%coefficients => null()
@@ -726,7 +778,294 @@ module approx_inverse_setup
          mat_ctx_scaled%mat = matrix
       end if
 
+      ! The two-level composite: its inner polynomial and B = A q1(A) both apply the matrix
+      ! (the outer polynomial applies B, which hasn't changed identity)
+      if (mat_ctx%is_composite) then
+         ierr = pflare_composite_op_set_mats_c(mat_ctx%composite_op%v, matrix%v, mat_ctx%composite_inner%v)
+         call MatShellGetContext(mat_ctx%composite_inner, mat_ctx_scaled, ierr)
+         mat_ctx_scaled%mat = matrix
+      end if
+
    end subroutine repoint_mf_poly_inverse
+
+   ! -------------------------------------------------------------------------------------------------------------------------------
+
+   pure integer function composite_n_roots(coefficients, first_col)
+
+      ! The number of roots one of the two polynomials of the composite stores in coefficients,
+      ! in columns first_col (real parts) and first_col + 1 (imaginary parts): the index of the
+      ! last root that isn't exactly zero. Zero roots are never applied, and the rows past
+      ! the last root of the polynomial with fewer roots are padding. At least one
+
+      ! ~~~~~~
+      PetscReal, dimension(:, :), intent(in) :: coefficients
+      integer, intent(in)                    :: first_col
+      integer :: i_loc
+      ! ~~~~~~
+
+      composite_n_roots = 1
+      do i_loc = size(coefficients, 1), 1, -1
+         if (coefficients(i_loc, first_col) /= 0d0 .OR. coefficients(i_loc, first_col + 1) /= 0d0) then
+            composite_n_roots = i_loc
+            exit
+         end if
+      end do
+
+   end function composite_n_roots
+
+   ! -------------------------------------------------------------------------------------------------------------------------------
+
+   subroutine ensure_composite_level_shell(op_matrix, vec_matrix, shell)
+
+      ! Makes sure shell is a matshell that applies a newton polynomial of op_matrix matrix-free,
+      ! for one of the two levels of the composite, and points it at op_matrix
+      ! Its roots are set by the caller. vec_matrix is an assembled matrix with the same
+      ! layout, used to create the temporary vectors with the right type (op_matrix can be a shell)
+
+      ! ~~~~~~
+      type(tMat), intent(in)    :: op_matrix, vec_matrix
+      type(tMat), intent(inout) :: shell
+
+      PetscInt :: global_rows, global_cols, local_rows, local_cols
+      PetscErrorCode :: ierr
+      MPIU_Comm :: MPI_COMM_MATRIX
+      VecType :: vtype
+      type(mat_ctxtype), pointer :: level_ctx => null()
+      ! ~~~~~~
+
+      if (PetscObjectIsNull(shell)) then
+
+         call PetscObjectGetComm(vec_matrix, MPI_COMM_MATRIX, ierr)
+         call MatGetLocalSize(vec_matrix, local_rows, local_cols, ierr)
+         call MatGetSize(vec_matrix, global_rows, global_cols, ierr)
+
+         ! Have to dynamically allocate this
+         allocate(level_ctx)
+         call MatCreateShell(MPI_COMM_MATRIX, local_rows, local_cols, global_rows, global_cols, &
+                     level_ctx, shell, ierr)
+         ! The same callbacks as the matrix-free newton polynomials without diagonal scaling
+         call MatShellSetOperation(shell, MATOP_MULT, petsc_matvec_poly_newton_mf, ierr)
+         call MatShellSetOperation(shell, MATOP_MULT_TRANSPOSE, petsc_matvec_poly_transpose_mf, ierr)
+         call MatAssemblyBegin(shell, MAT_FINAL_ASSEMBLY, ierr)
+         call MatAssemblyEnd(shell, MAT_FINAL_ASSEMBLY, ierr)
+         ! Have to make sure to set the type of vectors the shell creates
+         call MatGetVecType(vec_matrix, vtype, ierr)
+         call MatShellSetVecType(shell, vtype, ierr)
+
+         call mat_create_vec_device(vec_matrix, .FALSE., level_ctx%mf_temp_vec(MF_VEC_TEMP))
+         call mat_create_vec_device(vec_matrix, .FALSE., level_ctx%mf_temp_vec(MF_VEC_TEMP_THREE))
+         call mat_create_vec_device(vec_matrix, .TRUE., level_ctx%mf_temp_vec(MF_VEC_TEMP_TWO))
+      else
+         call MatShellGetContext(shell, level_ctx, ierr)
+      end if
+
+      ! This is the matrix whose inverse the level applies (just copying the pointer here)
+      level_ctx%mat = op_matrix
+      ! The composite shell owns the roots
+      level_ctx%own_coefficients = .FALSE.
+
+   end subroutine ensure_composite_level_shell
+
+   ! -------------------------------------------------------------------------------------------------------------------------------
+
+   subroutine calculate_gmres_polynomial_roots_composite(matrix, poly_order, outer_order, coefficients, arnoldi_block_size)
+
+      ! Computes the roots of the two polynomials of the two-level composite, q1(A) q2(B) with
+      ! B = A q1(A). q1 is an adaptive newton polynomial of order poly_order for the matrix and
+      ! q2 one of order outer_order for B, each computed by the routine that computes the
+      ! newton_adaptive type, the second on a matshell for B
+      ! On return coefficients has four columns, the real and imaginary parts of the roots of q1
+      ! and then of q2, with zero rows where one has fewer roots than the other
+
+      ! ~~~~~~
+      type(tMat), intent(in)                             :: matrix
+      integer, intent(in)                                :: poly_order, outer_order
+      PetscReal, dimension(:, :), pointer, intent(inout) :: coefficients
+      integer, intent(in), optional                      :: arnoldi_block_size
+
+      PetscReal, dimension(:, :), contiguous, pointer :: inner_roots, outer_roots
+      type(tMat) :: inner_shell, op_mat
+      type(mat_ctxtype), pointer :: level_ctx => null()
+      integer :: outer_order_eff, n_inner, n_outer, errorcode
+      PetscInt :: global_rows, global_cols
+      PetscErrorCode :: ierr
+      ! ~~~~~~
+
+      if (outer_order < 0) then
+         print *, "The order of the outer polynomial of the newton_composite inverse type must not be negative"
+         call MPI_Abort(MPI_COMM_WORLD, MPI_ERR_OTHER, errorcode)
+      end if
+
+      ! Like the order of the inner polynomial, the outer one can only go up to the matrix size
+      call MatGetSize(matrix, global_rows, global_cols, ierr)
+      outer_order_eff = outer_order
+      if (outer_order_eff + 1 > global_rows) outer_order_eff = int(global_rows - 1)
+
+      ! ~~~~~~~
+      ! The inner polynomial q1, for the matrix
+      ! ~~~~~~~
+      allocate(inner_roots(poly_order + 1, 2))
+      call calculate_gmres_polynomial_roots_newton(matrix, poly_order, NEWTON_ROOTS_ADAPTIVE, inner_roots, &
+               arnoldi_block_size)
+
+      ! ~~~~~~~
+      ! A temporary matshell for q1(A) and one for B = A q1(A)
+      ! ~~~~~~~
+      n_inner = composite_n_roots(inner_roots, 1)
+      call ensure_composite_level_shell(matrix, matrix, inner_shell)
+      call MatShellGetContext(inner_shell, level_ctx, ierr)
+      level_ctx%real_roots => inner_roots(1:n_inner, 1)
+      level_ctx%imag_roots => inner_roots(1:n_inner, 2)
+      level_ctx%coefficients => inner_roots(1:n_inner, 1)
+
+      ierr = pflare_composite_op_create_c(matrix%v, inner_shell%v, op_mat%v)
+      if (ierr /= 0) then
+         print *, "Creating the preconditioned operator of the newton_composite inverse type failed"
+         call MPI_Abort(MPI_COMM_WORLD, MPI_ERR_OTHER, errorcode)
+      end if
+
+      ! ~~~~~~~
+      ! The outer polynomial q2, for B
+      ! ~~~~~~~
+      allocate(outer_roots(outer_order_eff + 1, 2))
+      call calculate_gmres_polynomial_roots_newton(op_mat, outer_order_eff, NEWTON_ROOTS_ADAPTIVE, outer_roots, &
+               arnoldi_block_size)
+
+      ierr = pflare_composite_op_destroy_c(op_mat%v)
+      call reset_inverse_mat(inner_shell)
+
+      ! ~~~~~~~
+      ! Both sets of roots go back in the one array
+      ! ~~~~~~~
+      n_inner = size(inner_roots, 1)
+      n_outer = size(outer_roots, 1)
+      deallocate(coefficients)
+      allocate(coefficients(max(n_inner, n_outer), 4))
+      coefficients = 0d0
+      coefficients(1:n_inner, 1:2) = inner_roots
+      coefficients(1:n_outer, 3:4) = outer_roots
+      deallocate(inner_roots, outer_roots)
+
+   end subroutine calculate_gmres_polynomial_roots_composite
+
+   ! -------------------------------------------------------------------------------------------------------------------------------
+
+   subroutine build_gmres_polynomial_composite_inverse(matrix, coefficients, matrix_free, diag_scale_polys, inv_matrix)
+
+      ! Builds the matshell that applies the two-level composite polynomial q1(A) q2(B), B = A q1(A),
+      ! from the roots of the two polynomials in coefficients (see calculate_gmres_polynomial_roots_composite)
+      ! Can only be applied matrix-free
+      ! If inv_matrix already exists it is reused and pointed at the matrix and the coefficients,
+      ! which may have been reallocated since the last setup
+
+      ! ~~~~~~
+      type(tMat), intent(in)                                        :: matrix
+      PetscReal, dimension(:, :), target, contiguous, intent(inout) :: coefficients
+      logical, intent(in)                                           :: matrix_free, diag_scale_polys
+      type(tMat), intent(inout)                                     :: inv_matrix
+
+      PetscInt :: global_rows, global_cols, local_rows, local_cols
+      integer :: errorcode, n_inner, n_outer
+      PetscErrorCode :: ierr
+      MPIU_Comm :: MPI_COMM_MATRIX
+      VecType :: vtype
+      type(mat_ctxtype), pointer :: mat_ctx => null(), level_ctx => null()
+      type(tMat) :: temp_mat
+      ! ~~~~~~
+
+      if (.NOT. matrix_free) then
+         print *, "The newton_composite inverse type can only be applied matrix-free"
+         call MPI_Abort(MPI_COMM_WORLD, MPI_ERR_OTHER, errorcode)
+      end if
+      if (diag_scale_polys) then
+         print *, "The newton_composite inverse type cannot be diagonally scaled"
+         call MPI_Abort(MPI_COMM_WORLD, MPI_ERR_OTHER, errorcode)
+      end if
+      if (size(coefficients, 2) /= 4) then
+         print *, "The newton_composite inverse type needs coefficients with four columns"
+         call MPI_Abort(MPI_COMM_WORLD, MPI_ERR_OTHER, errorcode)
+      end if
+
+      ! If not re-using
+      if (PetscObjectIsNull(inv_matrix)) then
+
+         call PetscObjectGetComm(matrix, MPI_COMM_MATRIX, ierr)
+         call MatGetLocalSize(matrix, local_rows, local_cols, ierr)
+         call MatGetSize(matrix, global_rows, global_cols, ierr)
+
+         ! Have to dynamically allocate this
+         allocate(mat_ctx)
+         mat_ctx%is_composite = .TRUE.
+         call MatCreateShell(MPI_COMM_MATRIX, local_rows, local_cols, global_rows, global_cols, &
+                     mat_ctx, inv_matrix, ierr)
+         call MatShellSetOperation(inv_matrix, MATOP_MULT, petsc_matvec_composite_mf, ierr)
+         call MatShellSetOperation(inv_matrix, MATOP_MULT_TRANSPOSE, petsc_matvec_composite_transpose_mf, ierr)
+         call MatAssemblyBegin(inv_matrix, MAT_FINAL_ASSEMBLY, ierr)
+         call MatAssemblyEnd(inv_matrix, MAT_FINAL_ASSEMBLY, ierr)
+         ! Have to make sure to set the type of vectors the shell creates
+         call MatGetVecType(matrix, vtype, ierr)
+         call MatShellSetVecType(inv_matrix, vtype, ierr)
+         ! Holds q2(B) x between the two polynomials
+         call mat_create_vec_device(matrix, .FALSE., mat_ctx%mf_temp_vec(MF_VEC_TEMP))
+
+      ! Reusing
+      else
+         call MatShellGetContext(inv_matrix, mat_ctx, ierr)
+      end if
+
+      ! Free old owned coefficients before reassigning, as the newton builder does
+      if (mat_ctx%own_coefficients .AND. associated(mat_ctx%coefficients)) then
+         deallocate(mat_ctx%coefficients)
+         mat_ctx%coefficients => null()
+      end if
+
+      mat_ctx%mat = matrix
+      ! Pointer remapping turns the 2D coefficients into the 1D mat_ctx%coefficients
+      ! If the caller sets mat_ctx%own_coefficients, the context reset deallocates
+      ! through this pointer, which frees the whole 2D array
+      mat_ctx%coefficients(1:4*size(coefficients, 1)) => coefficients(:, :)
+
+      n_inner = composite_n_roots(coefficients, 1)
+      n_outer = composite_n_roots(coefficients, 3)
+
+      ! ~~~~~~~
+      ! q1(A)
+      ! ~~~~~~~
+      temp_mat = mat_ctx%composite_inner
+      call ensure_composite_level_shell(matrix, matrix, temp_mat)
+      mat_ctx%composite_inner = temp_mat
+      call MatShellGetContext(temp_mat, level_ctx, ierr)
+      level_ctx%real_roots => coefficients(1:n_inner, 1)
+      level_ctx%imag_roots => coefficients(1:n_inner, 2)
+      level_ctx%coefficients => coefficients(1:n_inner, 1)
+
+      ! ~~~~~~~
+      ! B = A q1(A)
+      ! ~~~~~~~
+      temp_mat = mat_ctx%composite_op
+      if (PetscObjectIsNull(temp_mat)) then
+         ierr = pflare_composite_op_create_c(matrix%v, mat_ctx%composite_inner%v, temp_mat%v)
+         mat_ctx%composite_op = temp_mat
+      else
+         ierr = pflare_composite_op_set_mats_c(temp_mat%v, matrix%v, mat_ctx%composite_inner%v)
+      end if
+      if (ierr /= 0) then
+         print *, "Creating the preconditioned operator of the newton_composite inverse type failed"
+         call MPI_Abort(MPI_COMM_WORLD, MPI_ERR_OTHER, errorcode)
+      end if
+
+      ! ~~~~~~~
+      ! q2(B)
+      ! ~~~~~~~
+      temp_mat = mat_ctx%composite_outer
+      call ensure_composite_level_shell(mat_ctx%composite_op, matrix, temp_mat)
+      mat_ctx%composite_outer = temp_mat
+      call MatShellGetContext(temp_mat, level_ctx, ierr)
+      level_ctx%real_roots => coefficients(1:n_outer, 3)
+      level_ctx%imag_roots => coefficients(1:n_outer, 4)
+      level_ctx%coefficients => coefficients(1:n_outer, 3)
+
+   end subroutine build_gmres_polynomial_composite_inverse
 
    ! -------------------------------------------------------------------------------------------------------------------------------
 

@@ -107,6 +107,27 @@ module c_petsc_interfaces
          PetscErrorCode :: mat_create_vec_device_c
       end function mat_create_vec_device_c
 
+      function pflare_composite_op_create_c(A_array, inner_array, B_array) &
+         bind(c, name="pflare_composite_op_create_c")
+         use iso_c_binding
+         integer(c_long_long) :: A_array, inner_array, B_array
+         PetscErrorCode :: pflare_composite_op_create_c
+      end function pflare_composite_op_create_c
+
+      function pflare_composite_op_set_mats_c(B_array, A_array, inner_array) &
+         bind(c, name="pflare_composite_op_set_mats_c")
+         use iso_c_binding
+         integer(c_long_long) :: B_array, A_array, inner_array
+         PetscErrorCode :: pflare_composite_op_set_mats_c
+      end function pflare_composite_op_set_mats_c
+
+      function pflare_composite_op_destroy_c(B_array) &
+         bind(c, name="pflare_composite_op_destroy_c")
+         use iso_c_binding
+         integer(c_long_long) :: B_array
+         PetscErrorCode :: pflare_composite_op_destroy_c
+      end function pflare_composite_op_destroy_c
+
       function mat_shell_set_device_vecs_c(A_array) &
          bind(c, name="mat_shell_set_device_vecs_c")
          use iso_c_binding
