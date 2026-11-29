@@ -262,6 +262,7 @@ static PetscErrorCode PCSetUp_AIR_c(PC pc)
    const char *prefix;
    PCPFLAREINVType f_type, c_type, coarsest_type;
    PCAIRZType z_type;
+   CFSplittingType cf_splitting_type;
    PetscBool mf_polys, diag_scale, coarsest_mf_polys, coarsest_diag_scale;
 
    // The two-level composite polynomial can only be applied matrix-free, so it can be the
@@ -277,8 +278,11 @@ static PetscErrorCode PCSetUp_AIR_c(PC pc)
       PetscCheck(!diag_scale, PetscObjectComm((PetscObject)pc), PETSC_ERR_SUP, "The newton_composite inverse type cannot be used with -pc_air_diag_scale_polys");
    }
    if (f_type == PFLAREINV_NEWTON_COMPOSITE) {
+      // The compatible relaxation CF splitting relaxes with an assembled F point inverse
+      PetscCall(PCAIRGetCFSplittingType(pc, &cf_splitting_type));
+      PetscCheck(cf_splitting_type != CF_CR, PetscObjectComm((PetscObject)pc), PETSC_ERR_SUP, "The newton_composite inverse type cannot be assembled, so it cannot be the F point inverse type with the compatible relaxation CF splitting - use a different -pc_air_cf_splitting_type or a different -pc_air_inverse_type");
       PetscCall(PCAIRGetZType(pc, &z_type));
-      PetscCheck(z_type != AIR_Z_PRODUCT, PetscObjectComm((PetscObject)pc), PETSC_ERR_SUP, "The newton_composite inverse type cannot be assembled to build the grid-transfer operators, so it cannot be the F point inverse type with a z_type of product - use it as the coarse grid solver or the C point smoother, or use a z_type of lair or sai");
+      PetscCheck(z_type != AIR_Z_PRODUCT, PetscObjectComm((PetscObject)pc), PETSC_ERR_SUP, "The newton_composite inverse type cannot be assembled to build the grid-transfer operators, so it cannot be the F point inverse type with a z_type of product - use it as the coarse grid solver or the C point smoother, or use a z_type of lair or lair_sai");
    }
    if (coarsest_type == PFLAREINV_NEWTON_COMPOSITE) {
       PetscCall(PCAIRGetCoarsestMatrixFreePolys(pc, &coarsest_mf_polys));
@@ -1013,7 +1017,7 @@ PETSC_EXTERN PetscErrorCode PCAIRGetStrongRThreshold(PC pc, PetscReal *input_rea
 . pc - the `PCAIR` preconditioner context
 
   Output Parameter:
-. inverse_type - the approximate inverse type, one of `PFLAREINV_POWER`, `PFLAREINV_ARNOLDI`, `PFLAREINV_NEWTON`, `PFLAREINV_NEWTON_NO_EXTRA`, `PFLAREINV_NEWTON_ADAPTIVE`, `PFLAREINV_NEUMANN`, `PFLAREINV_SAI`, `PFLAREINV_ISAI`, `PFLAREINV_WJACOBI`, `PFLAREINV_JACOBI`, or `PFLAREINV_L1JACOBI`
+. inverse_type - the approximate inverse type, one of `PFLAREINV_POWER`, `PFLAREINV_ARNOLDI`, `PFLAREINV_NEWTON`, `PFLAREINV_NEWTON_NO_EXTRA`, `PFLAREINV_NEWTON_ADAPTIVE`, `PFLAREINV_NEWTON_COMPOSITE`, `PFLAREINV_NEUMANN`, `PFLAREINV_SAI`, `PFLAREINV_ISAI`, `PFLAREINV_WJACOBI`, `PFLAREINV_JACOBI`, or `PFLAREINV_L1JACOBI`
 
   Level: intermediate
 
@@ -1035,7 +1039,7 @@ PETSC_EXTERN PetscErrorCode PCAIRGetInverseType(PC pc, PCPFLAREINVType *inverse_
 . pc - the `PCAIR` preconditioner context
 
   Output Parameter:
-. inverse_type - the approximate inverse type, one of `PFLAREINV_POWER`, `PFLAREINV_ARNOLDI`, `PFLAREINV_NEWTON`, `PFLAREINV_NEWTON_NO_EXTRA`, `PFLAREINV_NEWTON_ADAPTIVE`, `PFLAREINV_NEUMANN`, `PFLAREINV_SAI`, `PFLAREINV_ISAI`, `PFLAREINV_WJACOBI`, `PFLAREINV_JACOBI`, or `PFLAREINV_L1JACOBI`
+. inverse_type - the approximate inverse type, one of `PFLAREINV_POWER`, `PFLAREINV_ARNOLDI`, `PFLAREINV_NEWTON`, `PFLAREINV_NEWTON_NO_EXTRA`, `PFLAREINV_NEWTON_ADAPTIVE`, `PFLAREINV_NEWTON_COMPOSITE`, `PFLAREINV_NEUMANN`, `PFLAREINV_SAI`, `PFLAREINV_ISAI`, `PFLAREINV_WJACOBI`, `PFLAREINV_JACOBI`, or `PFLAREINV_L1JACOBI`
 
   Level: advanced
 
@@ -1283,7 +1287,7 @@ PETSC_EXTERN PetscErrorCode PCAIRGetCInverseSparsityOrder(PC pc, PetscInt *input
 . pc - the `PCAIR` preconditioner context
 
   Output Parameter:
-. inverse_type - the approximate inverse type, one of `PFLAREINV_POWER`, `PFLAREINV_ARNOLDI`, `PFLAREINV_NEWTON`, `PFLAREINV_NEWTON_NO_EXTRA`, `PFLAREINV_NEWTON_ADAPTIVE`, `PFLAREINV_NEUMANN`, `PFLAREINV_SAI`, `PFLAREINV_ISAI`, `PFLAREINV_WJACOBI`, `PFLAREINV_JACOBI`, or `PFLAREINV_L1JACOBI`
+. inverse_type - the approximate inverse type, one of `PFLAREINV_POWER`, `PFLAREINV_ARNOLDI`, `PFLAREINV_NEWTON`, `PFLAREINV_NEWTON_NO_EXTRA`, `PFLAREINV_NEWTON_ADAPTIVE`, `PFLAREINV_NEWTON_COMPOSITE`, `PFLAREINV_NEUMANN`, `PFLAREINV_SAI`, `PFLAREINV_ISAI`, `PFLAREINV_WJACOBI`, `PFLAREINV_JACOBI`, or `PFLAREINV_L1JACOBI`
 
   Level: intermediate
 
@@ -2028,6 +2032,7 @@ PETSC_EXTERN PetscErrorCode PCAIRSetProcessEqLimit(PC pc, PetscInt input_int)
   rows, and only affects the basis-building reductions of the `PFLAREINV_ARNOLDI`, `PFLAREINV_NEWTON`,
   `PFLAREINV_NEWTON_NO_EXTRA`, and `PFLAREINV_NEWTON_ADAPTIVE` polynomial inverse types (see `PCAIRSetInverseType()`). It does not apply to the
   `PFLAREINV_POWER` basis, which needs no such reductions; enabling it with the power basis is an error.
+  It is ignored by the `PFLAREINV_NEWTON_COMPOSITE` type.
 
 .seealso: [](ch_ksp), `PCAIR`, `PCAIRGetSubcomm()`, `PCAIRSetProcessorAgglom()`, `PCAIRSetInverseType()`
 @*/
@@ -2495,10 +2500,10 @@ PETSC_EXTERN PetscErrorCode PCAIRSetStrongRThreshold(PC pc, PetscReal input_real
 
   Input Parameters:
 + pc           - the `PCAIR` preconditioner context
-- inverse_type - the approximate inverse type, one of `PFLAREINV_POWER`, `PFLAREINV_ARNOLDI`, `PFLAREINV_NEWTON`, `PFLAREINV_NEWTON_NO_EXTRA`, `PFLAREINV_NEWTON_ADAPTIVE`, `PFLAREINV_NEUMANN`, `PFLAREINV_SAI`, `PFLAREINV_ISAI`, `PFLAREINV_WJACOBI`, `PFLAREINV_JACOBI`, or `PFLAREINV_L1JACOBI`
+- inverse_type - the approximate inverse type, one of `PFLAREINV_POWER`, `PFLAREINV_ARNOLDI`, `PFLAREINV_NEWTON`, `PFLAREINV_NEWTON_NO_EXTRA`, `PFLAREINV_NEWTON_ADAPTIVE`, `PFLAREINV_NEWTON_COMPOSITE`, `PFLAREINV_NEUMANN`, `PFLAREINV_SAI`, `PFLAREINV_ISAI`, `PFLAREINV_WJACOBI`, `PFLAREINV_JACOBI`, or `PFLAREINV_L1JACOBI`
 
   Options Database Key:
-. -pc_air_inverse_type (power|arnoldi|newton|newton_no_extra|newton_adaptive|neumann|sai|isai|wjacobi|jacobi|l1jacobi) - the approximate inverse type used for the F-point smoother; defaults to arnoldi
+. -pc_air_inverse_type (power|arnoldi|newton|newton_no_extra|newton_adaptive|newton_composite|neumann|sai|isai|wjacobi|jacobi|l1jacobi) - the approximate inverse type used for the F-point smoother; defaults to arnoldi
 
   Level: intermediate
 
@@ -2522,10 +2527,10 @@ PETSC_EXTERN PetscErrorCode PCAIRSetInverseType(PC pc, PCPFLAREINVType inverse_t
 
   Input Parameters:
 + pc           - the `PCAIR` preconditioner context
-- inverse_type - the approximate inverse type, one of `PFLAREINV_POWER`, `PFLAREINV_ARNOLDI`, `PFLAREINV_NEWTON`, `PFLAREINV_NEWTON_NO_EXTRA`, `PFLAREINV_NEWTON_ADAPTIVE`, `PFLAREINV_NEUMANN`, `PFLAREINV_SAI`, `PFLAREINV_ISAI`, `PFLAREINV_WJACOBI`, `PFLAREINV_JACOBI`, or `PFLAREINV_L1JACOBI`
+- inverse_type - the approximate inverse type, one of `PFLAREINV_POWER`, `PFLAREINV_ARNOLDI`, `PFLAREINV_NEWTON`, `PFLAREINV_NEWTON_NO_EXTRA`, `PFLAREINV_NEWTON_ADAPTIVE`, `PFLAREINV_NEWTON_COMPOSITE`, `PFLAREINV_NEUMANN`, `PFLAREINV_SAI`, `PFLAREINV_ISAI`, `PFLAREINV_WJACOBI`, `PFLAREINV_JACOBI`, or `PFLAREINV_L1JACOBI`
 
   Options Database Key:
-. -pc_air_c_inverse_type (power|arnoldi|newton|newton_no_extra|newton_adaptive|neumann|sai|isai|wjacobi|jacobi|l1jacobi) - the approximate inverse type used for the C-point smooth; if unset, defaults to the same as `-pc_air_inverse_type`
+. -pc_air_c_inverse_type (power|arnoldi|newton|newton_no_extra|newton_adaptive|newton_composite|neumann|sai|isai|wjacobi|jacobi|l1jacobi) - the approximate inverse type used for the C-point smooth; if unset, defaults to the same as `-pc_air_inverse_type`
 
   Level: advanced
 
@@ -2642,7 +2647,7 @@ PETSC_EXTERN PetscErrorCode PCAIRSetPolyOrder(PC pc, PetscInt input_int)
   Level: intermediate
 
   Note:
-  Only affects the `newton`, `newton_no_extra` and `newton_adaptive` inverse types (see `PCAIRSetInverseType()`).
+  Only affects the `newton`, `newton_no_extra`, `newton_adaptive` and `newton_composite` inverse types (see `PCAIRSetInverseType()`).
   With a block size bigger than zero the Krylov basis is built that many vectors at a time and orthogonalised
   twice, a block at a time, which needs two global reductions for each block where the ordinary (single-pass)
   Arnoldi needs two for each vector. This also gives a more accurate basis at high order, particularly with
@@ -2842,10 +2847,10 @@ PETSC_EXTERN PetscErrorCode PCAIRSetCInverseSparsityOrder(PC pc, PetscInt input_
 
   Input Parameters:
 + pc           - the `PCAIR` preconditioner context
-- inverse_type - the approximate inverse type, one of `PFLAREINV_POWER`, `PFLAREINV_ARNOLDI`, `PFLAREINV_NEWTON`, `PFLAREINV_NEWTON_NO_EXTRA`, `PFLAREINV_NEWTON_ADAPTIVE`, `PFLAREINV_NEUMANN`, `PFLAREINV_SAI`, `PFLAREINV_ISAI`, `PFLAREINV_WJACOBI`, `PFLAREINV_JACOBI`, or `PFLAREINV_L1JACOBI`
+- inverse_type - the approximate inverse type, one of `PFLAREINV_POWER`, `PFLAREINV_ARNOLDI`, `PFLAREINV_NEWTON`, `PFLAREINV_NEWTON_NO_EXTRA`, `PFLAREINV_NEWTON_ADAPTIVE`, `PFLAREINV_NEWTON_COMPOSITE`, `PFLAREINV_NEUMANN`, `PFLAREINV_SAI`, `PFLAREINV_ISAI`, `PFLAREINV_WJACOBI`, `PFLAREINV_JACOBI`, or `PFLAREINV_L1JACOBI`
 
   Options Database Key:
-. -pc_air_coarsest_inverse_type (power|arnoldi|newton|newton_no_extra|newton_adaptive|neumann|sai|isai|wjacobi|jacobi|l1jacobi) - the approximate inverse type used as the coarse-grid solver; defaults to arnoldi
+. -pc_air_coarsest_inverse_type (power|arnoldi|newton|newton_no_extra|newton_adaptive|newton_composite|neumann|sai|isai|wjacobi|jacobi|l1jacobi) - the approximate inverse type used as the coarse-grid solver; defaults to arnoldi
 
   Level: intermediate
 
@@ -2905,7 +2910,7 @@ PETSC_EXTERN PetscErrorCode PCAIRSetCoarsestPolyOrder(PC pc, PetscInt input_int)
   Level: intermediate
 
   Note:
-  Only affects the `newton`, `newton_no_extra` and `newton_adaptive` coarse-grid solver types (see
+  Only affects the `newton`, `newton_no_extra`, `newton_adaptive` and `newton_composite` coarse-grid solver types (see
   `PCAIRSetCoarsestInverseType()`). With a block size bigger than zero the Krylov basis is built that many vectors
   at a time and orthogonalised twice, a block at a time, which needs two global reductions for each block where
   the ordinary (single-pass) Arnoldi needs two for each vector. This also gives a more accurate basis at high
@@ -3810,7 +3815,7 @@ static PetscErrorCode PCView_AIR_c(PC pc, PetscViewer viewer)
          PetscCall(PCAIRGetDiagScalePolys(pc, &flg_diag_scale));
          PetscCall(PCAIRGetMatrixFreePolys(pc, &flg));
          PetscCall(PCAIRGetArnoldiBlockSize(pc, &input_int_block));
-         if (input_int_block > 0 && (input_type == PFLAREINV_NEWTON || input_type == PFLAREINV_NEWTON_NO_EXTRA || input_type == PFLAREINV_NEWTON_ADAPTIVE))
+         if (input_int_block > 0 && (input_type == PFLAREINV_NEWTON || input_type == PFLAREINV_NEWTON_NO_EXTRA || input_type == PFLAREINV_NEWTON_ADAPTIVE || input_type == PFLAREINV_NEWTON_COMPOSITE))
          {
             PetscCall(PetscViewerASCIIPrintf(viewer, "    s-step Arnoldi, block size %" PetscInt_FMT " \n", input_int_block));
          }
@@ -3929,7 +3934,7 @@ static PetscErrorCode PCView_AIR_c(PC pc, PetscViewer viewer)
             PetscCall(PCAIRGetDiagScalePolys(pc, &flg_diag_scale));
             PetscCall(PCAIRGetMatrixFreePolys(pc, &flg));
             PetscCall(PCAIRGetArnoldiBlockSize(pc, &input_int_block));
-            if (input_int_block > 0 && (input_type == PFLAREINV_NEWTON || input_type == PFLAREINV_NEWTON_NO_EXTRA || input_type == PFLAREINV_NEWTON_ADAPTIVE))
+            if (input_int_block > 0 && (input_type == PFLAREINV_NEWTON || input_type == PFLAREINV_NEWTON_NO_EXTRA || input_type == PFLAREINV_NEWTON_ADAPTIVE || input_type == PFLAREINV_NEWTON_COMPOSITE))
             {
                PetscCall(PetscViewerASCIIPrintf(viewer, "    s-step Arnoldi, block size %" PetscInt_FMT " \n", input_int_block));
             }
@@ -4038,7 +4043,7 @@ static PetscErrorCode PCView_AIR_c(PC pc, PetscViewer viewer)
             PetscCall(PCAIRGetDiagScalePolys(pc, &flg_diag_scale));
             PetscCall(PCAIRGetMatrixFreePolys(pc, &flg));
             PetscCall(PCAIRGetCArnoldiBlockSize(pc, &input_int_block));
-            if (input_int_block > 0 && (input_type == PFLAREINV_NEWTON || input_type == PFLAREINV_NEWTON_NO_EXTRA || input_type == PFLAREINV_NEWTON_ADAPTIVE))
+            if (input_int_block > 0 && (input_type == PFLAREINV_NEWTON || input_type == PFLAREINV_NEWTON_NO_EXTRA || input_type == PFLAREINV_NEWTON_ADAPTIVE || input_type == PFLAREINV_NEWTON_COMPOSITE))
             {
                PetscCall(PetscViewerASCIIPrintf(viewer, "    s-step Arnoldi, block size %" PetscInt_FMT " \n", input_int_block));
             }
@@ -4204,7 +4209,7 @@ static PetscErrorCode PCView_AIR_c(PC pc, PetscViewer viewer)
       PetscCall(PCAIRGetCoarsestDiagScalePolys(pc, &flg_diag_scale));
       PetscCall(PCAIRGetCoarsestMatrixFreePolys(pc, &flg));
       PetscCall(PCAIRGetCoarsestArnoldiBlockSize(pc, &input_int_block));
-      if (input_int_block > 0 && (input_type == PFLAREINV_NEWTON || input_type == PFLAREINV_NEWTON_NO_EXTRA || input_type == PFLAREINV_NEWTON_ADAPTIVE))
+      if (input_int_block > 0 && (input_type == PFLAREINV_NEWTON || input_type == PFLAREINV_NEWTON_NO_EXTRA || input_type == PFLAREINV_NEWTON_ADAPTIVE || input_type == PFLAREINV_NEWTON_COMPOSITE))
       {
          PetscCall(PetscViewerASCIIPrintf(viewer, "    s-step Arnoldi, block size %" PetscInt_FMT " \n", input_int_block));
       }
@@ -4328,7 +4333,7 @@ static PetscErrorCode PCView_AIR_c(PC pc, PetscViewer viewer)
 
   Options Database Keys:
 + -pc_air_z_type            (product|lair|lair_sai) - grid-transfer operator type; defaults to product
-. -pc_air_inverse_type      (power|arnoldi|newton|newton_no_extra|newton_adaptive|neumann|sai|isai|wjacobi|jacobi|l1jacobi) - approximate inverse used for smoothing; defaults to arnoldi
+. -pc_air_inverse_type      (power|arnoldi|newton|newton_no_extra|newton_adaptive|newton_composite|neumann|sai|isai|wjacobi|jacobi|l1jacobi) - approximate inverse used for smoothing; defaults to arnoldi
 . -pc_air_poly_order        poly_order - polynomial order if using a polynomial inverse type; defaults to 6
 . -pc_air_arnoldi_block_size block_size - block size of the s-step Arnoldi of a Newton basis inverse type; defaults to 0
 . -pc_air_smooth_type       smooth_type - type and number of smooths, any sequence of at most 10 f and c characters (for example ff, fc, fcf); defaults to ff

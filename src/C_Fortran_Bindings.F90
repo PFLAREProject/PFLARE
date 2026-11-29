@@ -325,7 +325,8 @@ module c_fortran_bindings
 
    !------------------------------------------------------------------------------------------------------------------------
 
-   subroutine pflareinv_shell_block_matapply_c(shell_ptr, x_ptr, y_ptr, applied_int) &
+   ! Recursive as the block apply of the newton composite comes back in here for its inner polynomial
+   recursive subroutine pflareinv_shell_block_matapply_c(shell_ptr, x_ptr, y_ptr, applied_int) &
          bind(C,name='pflareinv_shell_block_matapply_c')
 
       ! Applies one of the matrix-free polynomial matshells to a block of

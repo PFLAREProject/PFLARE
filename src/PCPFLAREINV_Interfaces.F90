@@ -342,7 +342,7 @@ module pcpflareinv_interfaces
 
       if (.NOT. c_associated(coeffs_c_ptr)) then
          print *, "PCPFLAREINVGetPolyCoeffs: no coefficients available; call PCSetUp first", &
-                  " (SAI, ISAI, WJacobi, Jacobi, L1Jacobi and Newton composite inverse types have none)"
+                  " (SAI, ISAI, WJacobi, Jacobi and L1Jacobi inverse types have none)"
          error stop 1
       end if
 

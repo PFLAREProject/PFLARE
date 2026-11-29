@@ -514,7 +514,7 @@ module gmres_poly_apply
 
 ! -------------------------------------------------------------------------------------------------------------------------------
 
-   subroutine petsc_matvec_poly_transpose_mf(mat, x, y)
+   recursive subroutine petsc_matvec_poly_transpose_mf(mat, x, y)
 
       ! Applies the transpose of a matrix-free polynomial inverse
       ! This is the MATOP_MULT_TRANSPOSE of every polynomial matshell we build -
@@ -531,7 +531,11 @@ module gmres_poly_apply
 
       ! Local
       PetscErrorCode :: ierr
-      type(mat_ctxtype), pointer :: mat_ctx => null()
+      ! This routine is recursive as the newton composite nests polynomial matshells:
+      ! the operator of its outer polynomial applies its inner polynomial, so we can
+      ! be entered again while already active. Hence mat_ctx has no initialiser, as
+      ! that would make it a saved pointer shared between the nested calls
+      type(mat_ctxtype), pointer :: mat_ctx
 
       ! ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -662,7 +666,7 @@ module gmres_poly_apply
 
 ! -------------------------------------------------------------------------------------------------------------------------------
 
-   subroutine petsc_matvec_poly_newton_mf(mat, x, y)
+   recursive subroutine petsc_matvec_poly_newton_mf(mat, x, y)
 
       ! Applies a matrix polynomial matrix-free as an inverse
       ! y = A x
@@ -677,7 +681,11 @@ module gmres_poly_apply
       ! Local
       PetscErrorCode :: ierr
       integer :: errorcode
-      type(mat_ctxtype), pointer :: mat_ctx => null()
+      ! This routine is recursive as the newton composite nests polynomial matshells:
+      ! the operator of its outer polynomial applies its inner polynomial, so we can
+      ! be entered again while already active. Hence mat_ctx has no initialiser, as
+      ! that would make it a saved pointer shared between the nested calls
+      type(mat_ctxtype), pointer :: mat_ctx
 
       ! ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -832,7 +840,8 @@ module gmres_poly_apply
 
 ! -------------------------------------------------------------------------------------------------------------------------------
 
-   subroutine petsc_newton(mat, real_roots, imag_roots, temp_vec, temp_vec_two, temp_vec_three, x, y)
+   ! Recursive as the newton composite nests polynomial matshells (see petsc_matvec_poly_newton_mf)
+   recursive subroutine petsc_newton(mat, real_roots, imag_roots, temp_vec, temp_vec_two, temp_vec_three, x, y)
 
       ! Applies a gmres polynomial in the newton basis matrix-free as an inverse
       ! The roots are stored in real_roots, imag_roots in the input matshell
@@ -1031,7 +1040,8 @@ module gmres_poly_apply
 
 ! -------------------------------------------------------------------------------------------------------------------------------
 
-   subroutine petsc_newton_block(mat_ctx, x_mat, y_mat, recip_diag, block_applied)
+   ! Recursive as the newton composite nests polynomial matshells (see petsc_matvec_poly_newton_mf)
+   recursive subroutine petsc_newton_block(mat_ctx, x_mat, y_mat, recip_diag, block_applied)
 
       ! Applies a gmres polynomial in the newton basis matrix-free as an inverse
       ! for a block of right hand sides, x_mat, ie the multiple rhs version of petsc_newton

@@ -1082,6 +1082,16 @@ run_tests_no_load_serial:
 	./adv_diff_fd -da_grid_x 60 -da_grid_y 60 -pc_type air -pc_air_coarsest_inverse_type newton_composite -pc_air_coarsest_poly_order 5 -pc_air_coarsest_composite_outer_order 3 -pc_air_coarsest_matrix_free_polys -ksp_max_it 5
 	./adv_diff_fd -da_grid_x 60 -da_grid_y 60 -pc_type air -pc_air_smooth_type fc -pc_air_c_inverse_type newton_composite -pc_air_c_poly_order 3 -pc_air_c_composite_outer_order 2 -pc_air_matrix_free_polys -ksp_max_it 5
 	./pcair_apply_transpose -pc_air_coarsest_inverse_type newton_composite -pc_air_coarsest_poly_order 5 -pc_air_coarsest_composite_outer_order 3 -pc_air_coarsest_matrix_free_polys
+	@echo "Test PCAIR with a two-level composite F point smoother with lair and lair_sai"
+	./adv_diff_fd -da_grid_x 60 -da_grid_y 60 -pc_type air -pc_air_inverse_type newton_composite -pc_air_poly_order 3 -pc_air_composite_outer_order 2 -pc_air_matrix_free_polys -pc_air_z_type lair -ksp_max_it 5
+	./adv_diff_fd -da_grid_x 60 -da_grid_y 60 -pc_type air -pc_air_inverse_type newton_composite -pc_air_poly_order 3 -pc_air_composite_outer_order 2 -pc_air_matrix_free_polys -pc_air_z_type lair_sai -ksp_max_it 5
+	@echo "Test PCAIR reuse with a two-level composite F point smoother"
+	./ex6f -m 10 -n 10 -pc_air_inverse_type newton_composite -pc_air_poly_order 3 -pc_air_composite_outer_order 2 -pc_air_matrix_free_polys -pc_air_z_type lair -regen -pc_air_reuse_sparsity -ksp_max_it 5
+	./ex6f -m 10 -n 10 -pc_air_inverse_type newton_composite -pc_air_poly_order 3 -pc_air_composite_outer_order 2 -pc_air_matrix_free_polys -pc_air_z_type lair -regen -pc_air_reuse_sparsity -pc_air_reuse_poly_coeffs -ksp_max_it 5
+	@echo "Test the two-level composite with a zero order inner or outer polynomial"
+	./ex6 -b_in_f 0 -f data/diag7_small500 -pc_type pflareinv -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 5 -pc_pflareinv_composite_outer_order 0 -ksp_max_it 15
+	./ex6 -b_in_f 0 -f data/diag7_small500 -pc_type pflareinv -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 0 -pc_pflareinv_composite_outer_order 5 -ksp_max_it 15
+	./ex6 -b_in_f 0 -f data/diag7_small500 -pc_type pflareinv -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 0 -pc_pflareinv_composite_outer_order 0 -ksp_max_it 30
 	./pflareinv_setcoeffs -pc_pflareinv_type neumann
 	./pflareinv_setcoeffs -pc_pflareinv_type neumann -pc_pflareinv_matrix_free
 	@echo "Test the assembled fixed sparsity polynomial inverses on a matrix with empty rows"
@@ -1716,6 +1726,8 @@ else
 	$(MPIEXEC) -n 2 ./adv_1d_multi_rhs -n 1000 -nrhs 5 -pc_pflareinv_matrix_free
 	@echo "Test multiple RHS block solve with a matrix-free Newton PCPFLAREINV in parallel"
 	$(MPIEXEC) -n 2 ./adv_1d_multi_rhs -n 1000 -nrhs 5 -pc_pflareinv_matrix_free -pc_pflareinv_type newton
+	@echo "Test multiple RHS block solve with a two-level composite PCPFLAREINV in parallel"
+	$(MPIEXEC) -n 2 ./adv_1d_multi_rhs -n 1000 -nrhs 5 -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 7 -pc_pflareinv_composite_outer_order 5
 	@echo "Test multiple RHS block solve with PCAIR via PCMatApply in parallel"
 	$(MPIEXEC) -n 2 ./adv_1d_multi_rhs -n 1000 -nrhs 5 -pc_type air
 	@echo "Test multiple RHS block solve with PCAIR on host MATDENSE blocks in parallel"

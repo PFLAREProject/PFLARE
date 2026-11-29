@@ -711,6 +711,17 @@ static PetscErrorCode MatProductNumeric_PFLARECompositeOp_Dense(Mat mat, Mat X, 
    PetscFunctionReturn(PETSC_SUCCESS);
 }
 
+// Frees the context of the matshell B = A q1(A), called when the matshell is destroyed
+static PetscErrorCode PFLARECompositeOpDestroy_Private(PetscCtxRt ctx)
+{
+   PFLARECompositeOp *op = *(PFLARECompositeOp **)ctx;
+   PetscFunctionBegin;
+   PetscCall(PFLARECompositeOpResetBlock_Private(op));
+   PetscCall(VecDestroy(&op->work));
+   PetscCall(PetscFree(op));
+   PetscFunctionReturn(PETSC_SUCCESS);
+}
+
 // Creates the matshell B = A q1(A), with inner the matshell that applies q1(A)
 PETSC_INTERN PetscErrorCode pflare_composite_op_create_c(Mat *A, Mat *inner, Mat *B)
 {
@@ -729,6 +740,7 @@ PETSC_INTERN PetscErrorCode pflare_composite_op_create_c(Mat *A, Mat *inner, Mat
    op->inner = *inner;
    PetscCall(mat_create_vec_device_c(A, 0, &op->work));
    PetscCall(MatCreateShell(comm, m, n, M, N, op, B));
+   PetscCall(MatShellSetContextDestroy(*B, PFLARECompositeOpDestroy_Private));
    PetscCall(MatShellSetOperation(*B, MATOP_MULT, (PetscErrorCodeFn *)MatMult_PFLARECompositeOp));
    PetscCall(MatShellSetOperation(*B, MATOP_MULT_TRANSPOSE, (PetscErrorCodeFn *)MatMultTranspose_PFLARECompositeOp));
    for (i = 0; i < (PetscInt)(sizeof(dense_types) / sizeof(dense_types[0])); i++) {
@@ -756,13 +768,8 @@ PETSC_INTERN PetscErrorCode pflare_composite_op_set_mats_c(Mat *B, Mat *A, Mat *
 // Destroys the matshell B = A q1(A) and its scratch
 PETSC_INTERN PetscErrorCode pflare_composite_op_destroy_c(Mat *B)
 {
-   PFLARECompositeOp *op;
    PetscFunctionBegin;
-   if (!*B) PetscFunctionReturn(PETSC_SUCCESS);
-   PetscCall(MatShellGetContext(*B, &op));
-   PetscCall(PFLARECompositeOpResetBlock_Private(op));
-   PetscCall(VecDestroy(&op->work));
-   PetscCall(PetscFree(op));
+   // The context is freed by the matshell itself when its last reference goes
    PetscCall(MatDestroy(B));
    PetscFunctionReturn(PETSC_SUCCESS);
 }

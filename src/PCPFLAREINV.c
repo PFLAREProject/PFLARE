@@ -315,7 +315,8 @@ static PetscErrorCode PCPFLAREINVGetMatrixFree_PFLAREINV(PC pc, PetscBool *flg)
 
    PetscFunctionBegin;
    inv_data = (PC_PFLAREINV *)pc->data;   
-   *flg = inv_data->matrix_free;
+   // The composite type is always applied matrix-free
+   *flg = (PetscBool)(inv_data->matrix_free || inv_data->inverse_type == PFLAREINV_NEWTON_COMPOSITE);
    PetscFunctionReturn(PETSC_SUCCESS);
 }
 
@@ -494,7 +495,7 @@ static PetscErrorCode PCPFLAREINVSetCompositeOuterOrder_PFLAREINV(PC pc, PetscIn
 
    PetscFunctionBegin;
    inv_data = (PC_PFLAREINV *)pc->data;
-   PetscCheck(outer_order >= 1, PetscObjectComm((PetscObject)pc), PETSC_ERR_ARG_OUTOFRANGE, "Composite outer order %" PetscInt_FMT " must be at least one", outer_order);
+   PetscCheck(outer_order >= 0, PetscObjectComm((PetscObject)pc), PETSC_ERR_ARG_OUTOFRANGE, "Composite outer order %" PetscInt_FMT " must not be negative", outer_order);
    if (inv_data->composite_outer_order == (int)outer_order) PetscFunctionReturn(PETSC_SUCCESS);
    PetscCall(PCReset_PFLAREINV_c(pc));
    inv_data->composite_outer_order = (int)outer_order;
@@ -688,7 +689,8 @@ static PetscErrorCode PCPFLAREINVSetMatrixFree_PFLAREINV(PC pc, PetscBool flg)
   Output Parameters:
 + coeffs - pointer to the column-major array of polynomial coefficients
 . rows   - the number of rows, equal to the polynomial order plus one (for the GMRES polynomial types the order is
-           clamped to one less than the global number of rows on small matrices)
+           clamped to one less than the global number of rows on small matrices); for the two-level composite it is
+           the larger of the number of roots of its inner and outer polynomials
 - cols   - the number of columns, 1 for the power, Arnoldi, and Neumann inverse types, 2 for the Newton types, or 4 for
            the two-level composite (the real and imaginary parts of the roots of its inner polynomial, then of its outer one,
            with zero rows where one has fewer roots than the other)
@@ -735,7 +737,8 @@ static PetscErrorCode PCPFLAREINVGetPolyCoeffs_PFLAREINV(PC pc, PetscReal **coef
   Input Parameters:
 + pc     - the `PCPFLAREINV` preconditioner context
 . coeffs - the column-major array of polynomial coefficients
-. rows   - the number of rows, equal to the polynomial order plus one
+. rows   - the number of rows, equal to the polynomial order plus one; for the two-level composite the larger of the
+           number of roots of its inner and outer polynomials
 - cols   - the number of columns, 1 for the power, Arnoldi, and Neumann inverse types, 2 for the Newton types, or 4 for
            the two-level composite (the real and imaginary parts of the roots of its inner polynomial, then of its outer one,
            with zero rows where one has fewer roots than the other)
@@ -1125,7 +1128,6 @@ static PetscErrorCode PCSetUp_PFLAREINV_c(PC pc)
    // We have to pass in an int
    // The composite type is always applied matrix-free
    int matrix_free_int = inv_data->matrix_free == PETSC_TRUE || type == PFLAREINV_NEWTON_COMPOSITE;
-   if (type == PFLAREINV_NEWTON_COMPOSITE) PetscCheck(inv_data->poly_order >= 1, comm, PETSC_ERR_ARG_OUTOFRANGE, "The newton_composite type needs a polynomial order of at least one");
    // We don't allow polynomail diagonal scaling through PCPFLAREINV
    // as the user could pass in a matshell as the matrix
    // It is the user's responsibility to have done the scaling beforehand
