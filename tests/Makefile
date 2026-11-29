@@ -251,6 +251,10 @@ run_tests_load_serial:
 	./ex6 -b_in_f 0 -f data/1138_bus -pc_type pflareinv -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 35 -pc_pflareinv_composite_outer_order 3 -pc_pflareinv_arnoldi_block_size 6 -ksp_norm_type unpreconditioned -ksp_max_it 5
 	@echo "Test two-level composite Newton GMRES polynomials, orders 7 and 8, on a diagonal matrix with small isolated eigenvalues"
 	./ex6 -b_in_f 0 -f data/diag7_small500 -pc_type pflareinv -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 7 -pc_pflareinv_composite_outer_order 8 -ksp_norm_type unpreconditioned -ksp_max_it 3
+	@echo "Test the two-level composite with a zero order inner or outer polynomial"
+	./ex6 -b_in_f 0 -f data/diag7_small500 -pc_type pflareinv -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 5 -pc_pflareinv_composite_outer_order 0 -ksp_max_it 15
+	./ex6 -b_in_f 0 -f data/diag7_small500 -pc_type pflareinv -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 0 -pc_pflareinv_composite_outer_order 5 -ksp_max_it 15
+	./ex6 -b_in_f 0 -f data/diag7_small500 -pc_type pflareinv -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 0 -pc_pflareinv_composite_outer_order 0 -ksp_max_it 30
 	@echo "Test power basis GMRES polynomials order 10 matrix-free on the badly scaled market matrix problem bcsstk19"
 	./ex6 -b_in_f 0 -f data/bcsstk19 -pc_type pflareinv -pc_pflareinv_type power -pc_pflareinv_poly_order 10 -pc_pflareinv_matrix_free -ksp_norm_type unpreconditioned -ksp_max_it 30
 	@echo "Test power basis GMRES polynomials order 10 with fixed sparsity on the badly scaled market matrix problem bcsstk19"
@@ -1091,10 +1095,6 @@ run_tests_no_load_serial:
 	@echo "Test PCAIR reuse with a two-level composite F point smoother"
 	./ex6f -m 10 -n 10 -pc_air_inverse_type newton_composite -pc_air_poly_order 3 -pc_air_composite_outer_order 2 -pc_air_matrix_free_polys -pc_air_z_type lair -regen -pc_air_reuse_sparsity -ksp_max_it 5
 	./ex6f -m 10 -n 10 -pc_air_inverse_type newton_composite -pc_air_poly_order 3 -pc_air_composite_outer_order 2 -pc_air_matrix_free_polys -pc_air_z_type lair -regen -pc_air_reuse_sparsity -pc_air_reuse_poly_coeffs -ksp_max_it 5
-	@echo "Test the two-level composite with a zero order inner or outer polynomial"
-	./ex6 -b_in_f 0 -f data/diag7_small500 -pc_type pflareinv -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 5 -pc_pflareinv_composite_outer_order 0 -ksp_max_it 15
-	./ex6 -b_in_f 0 -f data/diag7_small500 -pc_type pflareinv -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 0 -pc_pflareinv_composite_outer_order 5 -ksp_max_it 15
-	./ex6 -b_in_f 0 -f data/diag7_small500 -pc_type pflareinv -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 0 -pc_pflareinv_composite_outer_order 0 -ksp_max_it 30
 	./pflareinv_setcoeffs -pc_pflareinv_type neumann
 	./pflareinv_setcoeffs -pc_pflareinv_type neumann -pc_pflareinv_matrix_free
 	@echo "Test the assembled fixed sparsity polynomial inverses on a matrix with empty rows"
