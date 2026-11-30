@@ -25,7 +25,8 @@
 . `PFLAREINV_WJACOBI`         - weighted Jacobi
 . `PFLAREINV_JACOBI`          - unweighted Jacobi
 . `PFLAREINV_L1JACOBI`        - l1 Jacobi
-- `PFLAREINV_NEWTON_ADAPTIVE` - GMRES polynomial with the Newton basis, with the degree and the extra roots chosen adaptively
+. `PFLAREINV_NEWTON_ADAPTIVE` - GMRES polynomial with the Newton basis, with the degree and the extra roots chosen adaptively
+- `PFLAREINV_NEWTON_COMPOSITE` - two-level composite of adaptive Newton basis GMRES polynomials; always applied matrix-free, so in `PCAIR` only where an inverse is not assembled (the coarse grid solver and the smoothers)
 
   Level: intermediate
 
@@ -47,6 +48,7 @@ typedef enum {
    PFLAREINV_JACOBI,
    PFLAREINV_L1JACOBI,
    PFLAREINV_NEWTON_ADAPTIVE,
+   PFLAREINV_NEWTON_COMPOSITE,
 }  PCPFLAREINVType;
 
 /*E
@@ -129,6 +131,7 @@ PETSC_EXTERN void remove_from_sparse_match(Mat, Mat, int, int, PetscReal);
 /* Define PCPFLAREINV get routines */
 PETSC_EXTERN PetscErrorCode PCPFLAREINVGetPolyOrder(PC, PetscInt *);
 PETSC_EXTERN PetscErrorCode PCPFLAREINVGetArnoldiBlockSize(PC, PetscInt *);
+PETSC_EXTERN PetscErrorCode PCPFLAREINVGetCompositeOuterOrder(PC, PetscInt *);
 PETSC_EXTERN PetscErrorCode PCPFLAREINVGetSparsityOrder(PC, PetscInt *);
 PETSC_EXTERN PetscErrorCode PCPFLAREINVGetType(PC, PCPFLAREINVType *);
 PETSC_EXTERN PetscErrorCode PCPFLAREINVGetMatrixFree(PC, PetscBool *);
@@ -138,6 +141,7 @@ PETSC_EXTERN PetscErrorCode PCPFLAREINVGetInverseMat(PC, Mat *);
 /* Define PCPFLAREINV set routines */
 PETSC_EXTERN PetscErrorCode PCPFLAREINVSetPolyOrder(PC, PetscInt);
 PETSC_EXTERN PetscErrorCode PCPFLAREINVSetArnoldiBlockSize(PC, PetscInt);
+PETSC_EXTERN PetscErrorCode PCPFLAREINVSetCompositeOuterOrder(PC, PetscInt);
 PETSC_EXTERN PetscErrorCode PCPFLAREINVSetSparsityOrder(PC, PetscInt);
 PETSC_EXTERN PetscErrorCode PCPFLAREINVSetType(PC, PCPFLAREINVType);
 PETSC_EXTERN PetscErrorCode PCPFLAREINVSetMatrixFree(PC, PetscBool);
@@ -180,15 +184,18 @@ PETSC_EXTERN PetscErrorCode PCAIRGetInverseType(PC, PCPFLAREINVType *);
 PETSC_EXTERN PetscErrorCode PCAIRGetZType(PC, PCAIRZType *);
 PETSC_EXTERN PetscErrorCode PCAIRGetPolyOrder(PC, PetscInt *);
 PETSC_EXTERN PetscErrorCode PCAIRGetArnoldiBlockSize(PC, PetscInt *);
+PETSC_EXTERN PetscErrorCode PCAIRGetCompositeOuterOrder(PC, PetscInt *);
 PETSC_EXTERN PetscErrorCode PCAIRGetLairDistance(PC, PetscInt *);
 PETSC_EXTERN PetscErrorCode PCAIRGetInverseSparsityOrder(PC, PetscInt *);
 PETSC_EXTERN PetscErrorCode PCAIRGetCInverseType(PC, PCPFLAREINVType *);
 PETSC_EXTERN PetscErrorCode PCAIRGetCInverseSparsityOrder(PC, PetscInt *);
 PETSC_EXTERN PetscErrorCode PCAIRGetCPolyOrder(PC, PetscInt *);
 PETSC_EXTERN PetscErrorCode PCAIRGetCArnoldiBlockSize(PC, PetscInt *);
+PETSC_EXTERN PetscErrorCode PCAIRGetCCompositeOuterOrder(PC, PetscInt *);
 PETSC_EXTERN PetscErrorCode PCAIRGetCoarsestInverseType(PC, PCPFLAREINVType *);
 PETSC_EXTERN PetscErrorCode PCAIRGetCoarsestPolyOrder(PC, PetscInt *);
 PETSC_EXTERN PetscErrorCode PCAIRGetCoarsestArnoldiBlockSize(PC, PetscInt *);
+PETSC_EXTERN PetscErrorCode PCAIRGetCoarsestCompositeOuterOrder(PC, PetscInt *);
 PETSC_EXTERN PetscErrorCode PCAIRGetCoarsestInverseSparsityOrder(PC, PetscInt *);
 PETSC_EXTERN PetscErrorCode PCAIRGetCoarsestMatrixFreePolys(PC, PetscBool *);
 PETSC_EXTERN PetscErrorCode PCAIRGetCoarsestDiagScalePolys(PC, PetscBool *);
@@ -238,14 +245,17 @@ PETSC_EXTERN PetscErrorCode PCAIRSetZType(PC, PCAIRZType);
 PETSC_EXTERN PetscErrorCode PCAIRSetLairDistance(PC, PetscInt);
 PETSC_EXTERN PetscErrorCode PCAIRSetPolyOrder(PC, PetscInt);
 PETSC_EXTERN PetscErrorCode PCAIRSetArnoldiBlockSize(PC, PetscInt);
+PETSC_EXTERN PetscErrorCode PCAIRSetCompositeOuterOrder(PC, PetscInt);
 PETSC_EXTERN PetscErrorCode PCAIRSetInverseSparsityOrder(PC, PetscInt);
 PETSC_EXTERN PetscErrorCode PCAIRSetCInverseType(PC, PCPFLAREINVType);
 PETSC_EXTERN PetscErrorCode PCAIRSetCPolyOrder(PC, PetscInt);
 PETSC_EXTERN PetscErrorCode PCAIRSetCArnoldiBlockSize(PC, PetscInt);
+PETSC_EXTERN PetscErrorCode PCAIRSetCCompositeOuterOrder(PC, PetscInt);
 PETSC_EXTERN PetscErrorCode PCAIRSetCInverseSparsityOrder(PC, PetscInt);
 PETSC_EXTERN PetscErrorCode PCAIRSetCoarsestInverseType(PC, PCPFLAREINVType);
 PETSC_EXTERN PetscErrorCode PCAIRSetCoarsestPolyOrder(PC, PetscInt);
 PETSC_EXTERN PetscErrorCode PCAIRSetCoarsestArnoldiBlockSize(PC, PetscInt);
+PETSC_EXTERN PetscErrorCode PCAIRSetCoarsestCompositeOuterOrder(PC, PetscInt);
 PETSC_EXTERN PetscErrorCode PCAIRSetCoarsestInverseSparsityOrder(PC, PetscInt);
 PETSC_EXTERN PetscErrorCode PCAIRSetCoarsestMatrixFreePolys(PC, PetscBool);
 PETSC_EXTERN PetscErrorCode PCAIRSetCoarsestDiagScalePolys(PC, PetscBool);

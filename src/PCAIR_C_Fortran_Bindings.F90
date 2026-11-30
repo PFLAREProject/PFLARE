@@ -593,6 +593,23 @@ module pcair_c_fortran_bindings
       call PCAIRGetArnoldiBlockSize(pc, block_size, ierr)
 
    end subroutine PCAIRGetArnoldiBlockSize_c
+
+! -------------------------------------------------------------------------------------------------------------------------------
+
+   subroutine PCAIRGetCompositeOuterOrder_c(pc_ptr, outer_order) bind(C, name='PCAIRGetCompositeOuterOrder_c')
+
+      ! ~~~~~~~~
+      integer(c_long_long), intent(inout) :: pc_ptr
+      PetscInt, intent(out)         :: outer_order
+
+      type(tPC)                  :: pc
+      PetscErrorCode         :: ierr
+      ! ~~~~~~~~
+
+      pc%v = pc_ptr
+      call PCAIRGetCompositeOuterOrder(pc, outer_order, ierr)
+
+   end subroutine PCAIRGetCompositeOuterOrder_c
    
 ! -------------------------------------------------------------------------------------------------------------------------------
 
@@ -644,6 +661,23 @@ module pcair_c_fortran_bindings
       call PCAIRGetCArnoldiBlockSize(pc, block_size, ierr)
 
    end subroutine PCAIRGetCArnoldiBlockSize_c
+
+! -------------------------------------------------------------------------------------------------------------------------------
+
+   subroutine PCAIRGetCCompositeOuterOrder_c(pc_ptr, outer_order) bind(C, name='PCAIRGetCCompositeOuterOrder_c')
+
+      ! ~~~~~~~~
+      integer(c_long_long), intent(inout) :: pc_ptr
+      PetscInt, intent(out)         :: outer_order
+
+      type(tPC)                  :: pc
+      PetscErrorCode         :: ierr
+      ! ~~~~~~~~
+
+      pc%v = pc_ptr
+      call PCAIRGetCCompositeOuterOrder(pc, outer_order, ierr)
+
+   end subroutine PCAIRGetCCompositeOuterOrder_c
    
 ! -------------------------------------------------------------------------------------------------------------------------------
 
@@ -712,6 +746,23 @@ module pcair_c_fortran_bindings
       call PCAIRGetCoarsestArnoldiBlockSize(pc, block_size, ierr)
 
    end subroutine PCAIRGetCoarsestArnoldiBlockSize_c
+
+! -------------------------------------------------------------------------------------------------------------------------------
+
+   subroutine PCAIRGetCoarsestCompositeOuterOrder_c(pc_ptr, outer_order) bind(C, name='PCAIRGetCoarsestCompositeOuterOrder_c')
+
+      ! ~~~~~~~~
+      integer(c_long_long), intent(inout) :: pc_ptr
+      PetscInt, intent(out)         :: outer_order
+
+      type(tPC)                  :: pc
+      PetscErrorCode         :: ierr
+      ! ~~~~~~~~
+
+      pc%v = pc_ptr
+      call PCAIRGetCoarsestCompositeOuterOrder(pc, outer_order, ierr)
+
+   end subroutine PCAIRGetCoarsestCompositeOuterOrder_c
    
 ! -------------------------------------------------------------------------------------------------------------------------------
 
@@ -1687,6 +1738,23 @@ module pcair_c_fortran_bindings
       call PCAIRSetArnoldiBlockSize(pc, block_size, ierr)
 
    end subroutine PCAIRSetArnoldiBlockSize_c
+
+! -------------------------------------------------------------------------------------------------------------------------------
+
+   subroutine PCAIRSetCompositeOuterOrder_c(pc_ptr, outer_order) bind(C, name='PCAIRSetCompositeOuterOrder_c')
+
+      ! ~~~~~~~~
+      integer(c_long_long), intent(inout) :: pc_ptr
+      PetscInt, value, intent(in)          :: outer_order
+
+      type(tPC)                  :: pc
+      PetscErrorCode         :: ierr
+      ! ~~~~~~~~
+
+      pc%v = pc_ptr
+      call PCAIRSetCompositeOuterOrder(pc, outer_order, ierr)
+
+   end subroutine PCAIRSetCompositeOuterOrder_c
    
 ! -------------------------------------------------------------------------------------------------------------------------------
 
@@ -1738,6 +1806,23 @@ module pcair_c_fortran_bindings
       call PCAIRSetCArnoldiBlockSize(pc, block_size, ierr)
 
    end subroutine PCAIRSetCArnoldiBlockSize_c
+
+! -------------------------------------------------------------------------------------------------------------------------------
+
+   subroutine PCAIRSetCCompositeOuterOrder_c(pc_ptr, outer_order) bind(C, name='PCAIRSetCCompositeOuterOrder_c')
+
+      ! ~~~~~~~~
+      integer(c_long_long), intent(inout) :: pc_ptr
+      PetscInt, value, intent(in)          :: outer_order
+
+      type(tPC)                  :: pc
+      PetscErrorCode         :: ierr
+      ! ~~~~~~~~
+
+      pc%v = pc_ptr
+      call PCAIRSetCCompositeOuterOrder(pc, outer_order, ierr)
+
+   end subroutine PCAIRSetCCompositeOuterOrder_c
    
 ! -------------------------------------------------------------------------------------------------------------------------------
 
@@ -1806,6 +1891,23 @@ module pcair_c_fortran_bindings
       call PCAIRSetCoarsestArnoldiBlockSize(pc, block_size, ierr)
 
    end subroutine PCAIRSetCoarsestArnoldiBlockSize_c
+
+! -------------------------------------------------------------------------------------------------------------------------------
+
+   subroutine PCAIRSetCoarsestCompositeOuterOrder_c(pc_ptr, outer_order) bind(C, name='PCAIRSetCoarsestCompositeOuterOrder_c')
+
+      ! ~~~~~~~~
+      integer(c_long_long), intent(inout) :: pc_ptr
+      PetscInt, value, intent(in)          :: outer_order
+
+      type(tPC)                  :: pc
+      PetscErrorCode         :: ierr
+      ! ~~~~~~~~
+
+      pc%v = pc_ptr
+      call PCAIRSetCoarsestCompositeOuterOrder(pc, outer_order, ierr)
+
+   end subroutine PCAIRSetCoarsestCompositeOuterOrder_c
    
 ! -------------------------------------------------------------------------------------------------------------------------------
 

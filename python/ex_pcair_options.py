@@ -141,6 +141,17 @@ check('coarsest_poly_order', pflare.pcair_get_coarsest_poly_order(pc), 8)
 pflare.pcair_set_coarsest_arnoldi_block_size(pc, 20)
 check('coarsest_arnoldi_block_size', pflare.pcair_get_coarsest_arnoldi_block_size(pc), 20)
 
+# The outer order of the two-level composite, which the C point one follows until it is set itself
+check('composite_outer_order_default', pflare.pcair_get_composite_outer_order(pc), 4)
+pflare.pcair_set_composite_outer_order(pc, 7)
+check('composite_outer_order', pflare.pcair_get_composite_outer_order(pc), 7)
+check('c_composite_outer_order_follows_f', pflare.pcair_get_c_composite_outer_order(pc), 7)
+pflare.pcair_set_c_composite_outer_order(pc, 2)
+pflare.pcair_set_composite_outer_order(pc, 4)
+check('c_composite_outer_order_explicit', pflare.pcair_get_c_composite_outer_order(pc), 2)
+pflare.pcair_set_coarsest_composite_outer_order(pc, 6)
+check('coarsest_composite_outer_order', pflare.pcair_get_coarsest_composite_outer_order(pc), 6)
+
 # The F point block size, which the C point one follows until it is set itself
 check('arnoldi_block_size_default', pflare.pcair_get_arnoldi_block_size(pc), 0)
 pflare.pcair_set_arnoldi_block_size(pc, 12)

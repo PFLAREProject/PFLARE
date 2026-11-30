@@ -37,6 +37,14 @@ module pcpflareinv_interfaces
          PetscInt        :: b
          PetscErrorCode  :: PCPFLAREINVGetArnoldiBlockSize_mine
       end function PCPFLAREINVGetArnoldiBlockSize_mine 
+      function PCPFLAREINVGetCompositeOuterOrder_mine(A_array,b) &
+         bind(c, name="PCPFLAREINVGetCompositeOuterOrder")
+         use iso_c_binding
+#include "finclude/pflare_types.h"
+         integer(c_long_long), value            :: A_array
+         PetscInt        :: b
+         PetscErrorCode  :: PCPFLAREINVGetCompositeOuterOrder_mine
+      end function PCPFLAREINVGetCompositeOuterOrder_mine 
    end interface
    
    interface 
@@ -128,6 +136,14 @@ module pcpflareinv_interfaces
          PetscInt, value :: b
          PetscErrorCode  :: PCPFLAREINVSetArnoldiBlockSize_mine
       end function PCPFLAREINVSetArnoldiBlockSize_mine 
+      function PCPFLAREINVSetCompositeOuterOrder_mine(A_array,b) &
+         bind(c, name="PCPFLAREINVSetCompositeOuterOrder")
+         use iso_c_binding
+#include "finclude/pflare_types.h"
+         integer(c_long_long), value            :: A_array
+         PetscInt, value :: b
+         PetscErrorCode  :: PCPFLAREINVSetCompositeOuterOrder_mine
+      end function PCPFLAREINVSetCompositeOuterOrder_mine 
    end interface
    
    interface 
@@ -232,6 +248,23 @@ module pcpflareinv_interfaces
 
 ! -------------------------------------------------------------------------------------------------------------------------------
 
+   subroutine PCPFLAREINVGetCompositeOuterOrder(pc, outer_order, ierr)
+
+      ! ~~~~~~~~~~
+      type(tPC), intent(in)         :: pc
+      PetscInt, intent(inout)       :: outer_order
+      PetscErrorCode, intent(inout) :: ierr
+
+      integer(c_long_long) :: pc_ptr
+      ! ~~~~~~~~~~
+
+      pc_ptr= pc%v
+      ierr = PCPFLAREINVGetCompositeOuterOrder_mine(pc_ptr, outer_order)
+
+   end subroutine PCPFLAREINVGetCompositeOuterOrder    
+
+! -------------------------------------------------------------------------------------------------------------------------------
+
    subroutine PCPFLAREINVGetSparsityOrder(pc, order, ierr)
 
       ! ~~~~~~~~~~
@@ -309,7 +342,7 @@ module pcpflareinv_interfaces
 
       if (.NOT. c_associated(coeffs_c_ptr)) then
          print *, "PCPFLAREINVGetPolyCoeffs: no coefficients available; call PCSetUp first", &
-                  " (SAI, ISAI, WJacobi, Jacobi and L1Jacobi inverse types have no coefficients)"
+                  " (SAI, ISAI, WJacobi, Jacobi and L1Jacobi inverse types have none)"
          error stop 1
       end if
 
@@ -409,6 +442,23 @@ module pcpflareinv_interfaces
       ierr = PCPFLAREINVSetArnoldiBlockSize_mine(pc_ptr, block_size)
 
    end subroutine PCPFLAREINVSetArnoldiBlockSize    
+
+! -------------------------------------------------------------------------------------------------------------------------------
+
+   subroutine PCPFLAREINVSetCompositeOuterOrder(pc, outer_order, ierr)
+
+      ! ~~~~~~~~~~
+      type(tPC), intent(in)         :: pc
+      PetscInt, intent(in)       :: outer_order
+      PetscErrorCode, intent(inout) :: ierr
+
+      integer(c_long_long) :: pc_ptr
+      ! ~~~~~~~~~~
+
+      pc_ptr= pc%v
+      ierr = PCPFLAREINVSetCompositeOuterOrder_mine(pc_ptr, outer_order)
+
+   end subroutine PCPFLAREINVSetCompositeOuterOrder    
 
 ! -------------------------------------------------------------------------------------------------------------------------------
 

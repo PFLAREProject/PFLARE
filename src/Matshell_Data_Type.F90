@@ -52,6 +52,15 @@ module matshell_data_type
       ! The mat the twin above was built from, so we can spot mat being swapped
       ! out from under us - the same handle comparison as mf_product_mat
       type(tMat) :: mf_transpose_source
+      ! The two-level composite polynomial (PFLAREINV_NEWTON_COMPOSITE), which applies
+      ! q1(A) q2(B) with B = A q1(A). The shell with is_composite set owns three more shells:
+      ! composite_inner applies q1(A), composite_op applies B (built in C, see
+      ! pflare_composite_op_create_c) and composite_outer applies q2(B)
+      ! Its coefficients have four columns, the roots of q1 in the first two and those of q2
+      ! in the last two, padded with zero rows where one has fewer roots than the other
+      ! The two inner shells borrow their roots from it and never own them
+      logical :: is_composite = .FALSE.
+      type(tMat) :: composite_inner, composite_op, composite_outer
       type(air_multigrid_data), pointer :: air_data => null()
 
    end type mat_ctxtype

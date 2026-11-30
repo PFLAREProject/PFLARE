@@ -84,13 +84,16 @@ cdef extern:
 	PetscErrorCode PCAIRGetLairDistance(PetscPC pc, PetscInt *distance)
 	PetscErrorCode PCAIRGetPolyOrder(PetscPC pc, PetscInt *order)
 	PetscErrorCode PCAIRGetArnoldiBlockSize(PetscPC pc, PetscInt *block_size)
+	PetscErrorCode PCAIRGetCompositeOuterOrder(PetscPC pc, PetscInt *outer_order)
 	PetscErrorCode PCAIRGetInverseSparsityOrder(PetscPC pc, PetscInt *order)
 	PetscErrorCode PCAIRGetCPolyOrder(PetscPC pc, PetscInt *order)
 	PetscErrorCode PCAIRGetCArnoldiBlockSize(PetscPC pc, PetscInt *block_size)
+	PetscErrorCode PCAIRGetCCompositeOuterOrder(PetscPC pc, PetscInt *outer_order)
 	PetscErrorCode PCAIRGetCInverseSparsityOrder(PetscPC pc, PetscInt *order)
 	PetscErrorCode PCAIRGetCoarsestInverseType(PetscPC pc, int *inv_type)
 	PetscErrorCode PCAIRGetCoarsestPolyOrder(PetscPC pc, PetscInt *order)
 	PetscErrorCode PCAIRGetCoarsestArnoldiBlockSize(PetscPC pc, PetscInt *block_size)
+	PetscErrorCode PCAIRGetCoarsestCompositeOuterOrder(PetscPC pc, PetscInt *outer_order)
 	PetscErrorCode PCAIRGetCoarsestInverseSparsityOrder(PetscPC pc, PetscInt *order)
 	PetscErrorCode PCAIRGetCoarsestMatrixFreePolys(PetscPC pc, PetscBool *mf)
 	PetscErrorCode PCAIRGetCoarsestDiagScalePolys(PetscPC pc, PetscBool *scale)
@@ -153,13 +156,16 @@ cdef extern:
 	PetscErrorCode PCAIRSetLairDistance(PetscPC pc, PetscInt distance)
 	PetscErrorCode PCAIRSetPolyOrder(PetscPC pc, PetscInt order)
 	PetscErrorCode PCAIRSetArnoldiBlockSize(PetscPC pc, PetscInt block_size)
+	PetscErrorCode PCAIRSetCompositeOuterOrder(PetscPC pc, PetscInt outer_order)
 	PetscErrorCode PCAIRSetInverseSparsityOrder(PetscPC pc, PetscInt order)
 	PetscErrorCode PCAIRSetCPolyOrder(PetscPC pc, PetscInt order)
 	PetscErrorCode PCAIRSetCArnoldiBlockSize(PetscPC pc, PetscInt block_size)
+	PetscErrorCode PCAIRSetCCompositeOuterOrder(PetscPC pc, PetscInt outer_order)
 	PetscErrorCode PCAIRSetCInverseSparsityOrder(PetscPC pc, PetscInt order)
 	PetscErrorCode PCAIRSetCoarsestInverseType(PetscPC pc, int inv_type)
 	PetscErrorCode PCAIRSetCoarsestPolyOrder(PetscPC pc, PetscInt order)
 	PetscErrorCode PCAIRSetCoarsestArnoldiBlockSize(PetscPC pc, PetscInt block_size)
+	PetscErrorCode PCAIRSetCoarsestCompositeOuterOrder(PetscPC pc, PetscInt outer_order)
 	PetscErrorCode PCAIRSetCoarsestInverseSparsityOrder(PetscPC pc, PetscInt order)
 	PetscErrorCode PCAIRSetCoarsestMatrixFreePolys(PetscPC pc, PetscBool mf)
 	PetscErrorCode PCAIRSetCoarsestDiagScalePolys(PetscPC pc, PetscBool scale)
@@ -184,6 +190,7 @@ cdef extern:
 	# PCPFLAREINV - Get routines (PC passed by value, not pointer)
 	PetscErrorCode PCPFLAREINVGetPolyOrder(PetscPC pc, PetscInt *order)
 	PetscErrorCode PCPFLAREINVGetArnoldiBlockSize(PetscPC pc, PetscInt *block_size)
+	PetscErrorCode PCPFLAREINVGetCompositeOuterOrder(PetscPC pc, PetscInt *outer_order)
 	PetscErrorCode PCPFLAREINVGetSparsityOrder(PetscPC pc, PetscInt *order)
 	PetscErrorCode PCPFLAREINVGetType(PetscPC pc, int *pflare_type)
 	PetscErrorCode PCPFLAREINVGetMatrixFree(PetscPC pc, PetscBool *flag)
@@ -200,6 +207,7 @@ cdef extern:
 	# PCPFLAREINV - Set routines (PC passed by value, not pointer)
 	PetscErrorCode PCPFLAREINVSetPolyOrder(PetscPC pc, PetscInt order)
 	PetscErrorCode PCPFLAREINVSetArnoldiBlockSize(PetscPC pc, PetscInt block_size)
+	PetscErrorCode PCPFLAREINVSetCompositeOuterOrder(PetscPC pc, PetscInt outer_order)
 	PetscErrorCode PCPFLAREINVSetSparsityOrder(PetscPC pc, PetscInt order)
 	PetscErrorCode PCPFLAREINVSetType(PetscPC pc, int pflare_type)
 	PetscErrorCode PCPFLAREINVSetMatrixFree(PetscPC pc, PetscBool flag)
@@ -393,6 +401,11 @@ cpdef int pcair_get_arnoldi_block_size(PC pc):
 	CHKERR(PCAIRGetArnoldiBlockSize(pc.pc, &result))
 	return <int>result
 
+cpdef int pcair_get_composite_outer_order(PC pc):
+	cdef PetscInt result = 0
+	CHKERR(PCAIRGetCompositeOuterOrder(pc.pc, &result))
+	return <int>result
+
 cpdef int pcair_get_inverse_sparsity_order(PC pc):
 	cdef PetscInt result = 0
 	CHKERR(PCAIRGetInverseSparsityOrder(pc.pc, &result))
@@ -406,6 +419,11 @@ cpdef int pcair_get_c_poly_order(PC pc):
 cpdef int pcair_get_c_arnoldi_block_size(PC pc):
 	cdef PetscInt result = 0
 	CHKERR(PCAIRGetCArnoldiBlockSize(pc.pc, &result))
+	return <int>result
+
+cpdef int pcair_get_c_composite_outer_order(PC pc):
+	cdef PetscInt result = 0
+	CHKERR(PCAIRGetCCompositeOuterOrder(pc.pc, &result))
 	return <int>result
 
 cpdef int pcair_get_c_inverse_sparsity_order(PC pc):
@@ -426,6 +444,11 @@ cpdef int pcair_get_coarsest_poly_order(PC pc):
 cpdef int pcair_get_coarsest_arnoldi_block_size(PC pc):
 	cdef PetscInt result = 0
 	CHKERR(PCAIRGetCoarsestArnoldiBlockSize(pc.pc, &result))
+	return <int>result
+
+cpdef int pcair_get_coarsest_composite_outer_order(PC pc):
+	cdef PetscInt result = 0
+	CHKERR(PCAIRGetCoarsestCompositeOuterOrder(pc.pc, &result))
 	return <int>result
 
 cpdef int pcair_get_coarsest_inverse_sparsity_order(PC pc):
@@ -532,9 +555,12 @@ cpdef pcair_get_poly_coeffs(PC pc, int petsc_level, int which_inverse):
 
 	Returns
 	-------
-	numpy.ndarray, shape (n, 1_or_2), Fortran-contiguous
+	numpy.ndarray, shape (n, 1_2_or_4), Fortran-contiguous
 	    Column 0: real coefficients (power/Arnoldi/Neumann) or real roots (Newton).
 	    Column 1: imaginary roots (Newton basis only).
+	    The two-level composite (newton_composite) has 4 columns: the real and
+	    imaginary roots of its inner polynomial, then of its outer one, with zero
+	    rows where one has fewer roots than the other.
 	    n is poly_order+1, except with the newton basis, which can have
 	    more rows when extra roots are added for stability.
 	"""
@@ -666,6 +692,9 @@ cpdef pcair_set_poly_order(PC pc, int order):
 cpdef pcair_set_arnoldi_block_size(PC pc, int block_size):
 	CHKERR(PCAIRSetArnoldiBlockSize(pc.pc, <PetscInt>block_size))
 
+cpdef pcair_set_composite_outer_order(PC pc, int outer_order):
+	CHKERR(PCAIRSetCompositeOuterOrder(pc.pc, <PetscInt>outer_order))
+
 cpdef pcair_set_inverse_sparsity_order(PC pc, int order):
 	CHKERR(PCAIRSetInverseSparsityOrder(pc.pc, <PetscInt>order))
 
@@ -674,6 +703,9 @@ cpdef pcair_set_c_poly_order(PC pc, int order):
 
 cpdef pcair_set_c_arnoldi_block_size(PC pc, int block_size):
 	CHKERR(PCAIRSetCArnoldiBlockSize(pc.pc, <PetscInt>block_size))
+
+cpdef pcair_set_c_composite_outer_order(PC pc, int outer_order):
+	CHKERR(PCAIRSetCCompositeOuterOrder(pc.pc, <PetscInt>outer_order))
 
 cpdef pcair_set_c_inverse_sparsity_order(PC pc, int order):
 	CHKERR(PCAIRSetCInverseSparsityOrder(pc.pc, <PetscInt>order))
@@ -686,6 +718,9 @@ cpdef pcair_set_coarsest_poly_order(PC pc, int order):
 
 cpdef pcair_set_coarsest_arnoldi_block_size(PC pc, int block_size):
 	CHKERR(PCAIRSetCoarsestArnoldiBlockSize(pc.pc, <PetscInt>block_size))
+
+cpdef pcair_set_coarsest_composite_outer_order(PC pc, int outer_order):
+	CHKERR(PCAIRSetCoarsestCompositeOuterOrder(pc.pc, <PetscInt>outer_order))
 
 cpdef pcair_set_coarsest_inverse_sparsity_order(PC pc, int order):
 	CHKERR(PCAIRSetCoarsestInverseSparsityOrder(pc.pc, <PetscInt>order))
@@ -758,6 +793,7 @@ cpdef pcair_set_poly_coeffs(PC pc, int petsc_level, int which_inverse, coeffs):
 	    Arnoldi bases. For the Newton bases (newton, newton_no_extra, newton_adaptive) the rows
 	    are the roots, whose number can differ between setups, so any shape
 	    (n, 2) with n >= poly_order+1 is accepted and PCAIR resizes its storage.
+	    The same holds for the two-level composite (newton_composite), with 4 columns.
 	    Every rank must pass the same coefficients; this is not checked, to
 	    keep the call cheap (no reductions).
 	"""
@@ -783,6 +819,9 @@ cpdef pcpflareinv_get_poly_coeffs(PC pc):
 	numpy.ndarray, shape (poly_order+1, 1_or_2), Fortran-contiguous
 	    Column 0: real coefficients (power/Arnoldi/Neumann) or real roots (Newton).
 	    Column 1: imaginary roots (Newton basis only).
+	    The two-level composite (newton_composite) has shape (n, 4): the real and
+	    imaginary roots of its inner polynomial, then of its outer one, with n the
+	    larger of their numbers of roots.
 	"""
 	cdef PetscReal *coeffs_ptr = NULL
 	cdef PetscInt rows = 0, cols = 0
@@ -805,7 +844,7 @@ cpdef pcpflareinv_set_poly_coeffs(PC pc, coeffs):
 	    A PCPFLAREINV preconditioner.
 	coeffs : numpy.ndarray
 	    Coefficient array as returned by pcpflareinv_get_poly_coeffs.
-	    Must have shape (poly_order+1, 1_or_2).
+	    Must have shape (poly_order+1, 1_or_2), or (n, 4) for the two-level composite.
 	"""
 	# See pcair_set_poly_coeffs: stage in the build's PetscReal dtype so the
 	# PetscReal* has the right element width under single precision.
@@ -866,6 +905,14 @@ cpdef pcpflareinv_get_inverse_mat(PC pc):
 	# increment the count to keep the PC's matrix valid
 	PetscObjectReference(<void*>mat.mat)
 	return mat
+
+cpdef int pcpflareinv_get_composite_outer_order(PC pc):
+	cdef PetscInt result = 0
+	CHKERR(PCPFLAREINVGetCompositeOuterOrder(pc.pc, &result))
+	return <int>result
+
+cpdef pcpflareinv_set_composite_outer_order(PC pc, int outer_order):
+	CHKERR(PCPFLAREINVSetCompositeOuterOrder(pc.pc, <PetscInt>outer_order))
 
 cpdef pcpflareinv_set_poly_order(PC pc, int order):
 	CHKERR(PCPFLAREINVSetPolyOrder(pc.pc, <PetscInt>order))

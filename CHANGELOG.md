@@ -9,6 +9,15 @@ for earlier changes please see the git history.
 - New `newton_adaptive` inverse type for PCPFLAREINV and PCAIR: a Newton basis
   GMRES polynomial that drops any degree that does not reduce the residual and
   only adds extra roots where they do not make the polynomial worse
+- New `newton_composite` inverse type: a two-level composite of adaptive Newton
+  basis GMRES polynomials, giving a polynomial whose degree is close to the product of
+  `-pc_pflareinv_poly_order` and `-pc_pflareinv_composite_outer_order` (one less than the
+  product of the two orders plus one) while only
+  building Krylov bases of those two sizes. Always applied matrix-free. In PCAIR it
+  can be the coarse grid solver or a smoother, with the outer order set by
+  `-pc_air_coarsest_composite_outer_order`, `-pc_air_composite_outer_order` and
+  `-pc_air_c_composite_outer_order`. Its coefficients are the roots of the two
+  polynomials in four columns
 - New `-pc_pflareinv_arnoldi_block_size` and `-pc_air_arnoldi_block_size` (with
   `c_` and `coarsest_` versions): an s-step Arnoldi with every block orthogonalised
   twice, giving far fewer reductions and a more accurate basis at high order,

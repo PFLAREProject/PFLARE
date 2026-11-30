@@ -25,6 +25,8 @@ module pflare_parameters
    PetscEnum, parameter :: PFLAREINV_JACOBI            = 8
    PetscEnum, parameter :: PFLAREINV_L1JACOBI          = 9
    PetscEnum, parameter :: PFLAREINV_NEWTON_ADAPTIVE   = 10
+   ! Two-level composite of adaptive newton polynomials, q1(A) q2(A q1(A)) - always matrix-free
+   PetscEnum, parameter :: PFLAREINV_NEWTON_COMPOSITE  = 11
 
    ! --------------------------------------------------------
    ! Z / restrictor construction types (PCAIRZType)
