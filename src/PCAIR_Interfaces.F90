@@ -2120,6 +2120,10 @@ module pcair_interfaces
 
    subroutine PCAIRSetSmoothType(pc, input_string, ierr) 
 
+      ! If the hierarchy has been built and already holds everything the new smooth type needs,
+      ! the smooth type is changed without a reset: smooths can always be dropped, and C smooths
+      ! added if the hierarchy was built with them. Otherwise the hierarchy is rebuilt on the next setup
+
       ! ~~~~~~~~
       type(tPC), intent(inout)       :: pc
       character(len = *), intent(in) :: input_string
@@ -2127,16 +2131,19 @@ module pcair_interfaces
 
       type(air_options), pointer :: options
       type(tPC)                  :: pc_shell      
+      type(pc_air_multigrid_data), pointer :: pc_air_data=>null()
       character(len = 1) :: current_char, old_char
       character(len = PETSC_MAX_PATH_LEN) :: old_string
-      integer :: smooth_order_index
+      integer, dimension(:), allocatable :: smooth_order
+      integer :: smooth_order_index, our_level
       integer :: errorcode, n, i
+      logical :: any_c_smooths
       ! ~~~~~~~~
 
       ! Each block of consecutive f or c characters takes one entry of smooth_order
       ! and the C interfaces only pass 10 characters, so limit the length
       ! to the size of smooth_order
-      call PCAIRGetOptions(pc, options)
+      call PCAIRGetOptionsAndShell(pc, options, pc_shell)
       if (len_trim(input_string) > size(options%smooth_order)) then
          print *, "Smooth order must be at most ", size(options%smooth_order), " characters"
          call MPI_Abort(MPI_COMM_WORLD, MPI_ERR_OTHER, errorcode)
@@ -2148,12 +2155,6 @@ module pcair_interfaces
          return
       end if
 
-      ! Set the options
-      call PCAIRGetOptionsAndShell(pc, options, pc_shell)    
-      call PCReset(pc_shell, ierr)
-      call PCReset_AIR_Shell(pc_shell, ierr)
-      call PCMarkNotSetUp_c(pc%v)      
-
       n = len_trim(input_string)
       if (n == 0) then
          print *, "Smooth order must be non-zero length"
@@ -2162,8 +2163,9 @@ module pcair_interfaces
       
       old_char = "0"
       smooth_order_index = 1
-      options%smooth_order = 0
-      options%any_c_smooths = .FALSE.
+      allocate(smooth_order(size(options%smooth_order)))
+      smooth_order = 0
+      any_c_smooths = .FALSE.
       do i = 1, n
 
          current_char = input_string(i:i)
@@ -2174,10 +2176,10 @@ module pcair_interfaces
 
          select case (current_char)
          case ('f', 'F')
-            options%smooth_order(smooth_order_index) = options%smooth_order(smooth_order_index) + 1
+            smooth_order(smooth_order_index) = smooth_order(smooth_order_index) + 1
          case ('c', 'C')
-            options%smooth_order(smooth_order_index) = options%smooth_order(smooth_order_index) - 1
-            options%any_c_smooths = .TRUE.
+            smooth_order(smooth_order_index) = smooth_order(smooth_order_index) - 1
+            any_c_smooths = .TRUE.
          case default
             print *, "Smooth order must be only f or c characters"
             call MPI_Abort(MPI_COMM_WORLD, MPI_ERR_OTHER, errorcode) 
@@ -2185,6 +2187,35 @@ module pcair_interfaces
 
          old_char = current_char
       end do      
+
+      options%smooth_order = smooth_order
+      options%any_c_smooths = any_c_smooths
+
+      ! The F point smoothing data is always built, so we can change the smooth type
+      ! without a reset if the hierarchy exists and either has no C smooths or already holds
+      ! the C point data. With full smoothing up and down there are no F and C smooths
+      call PCShellGetContext(pc_shell, pc_air_data, ierr)
+      if (pc_air_data%air_data%no_levels > 1 .AND. &
+            .NOT. options%full_smoothing_up_and_down .AND. &
+            (.NOT. any_c_smooths .OR. pc_air_data%air_data%c_smooth_data)) then
+
+         ! The smooths on each level are read when they're applied
+         ! Keep any F smooths cut to one iteration on levels where Aff is diagonal
+         do our_level = 1, pc_air_data%air_data%no_levels - 1
+            pc_air_data%air_data%smooth_order_levels(our_level)%array = smooth_order
+            if (pc_air_data%air_data%one_f_smooth_levels(our_level)) then
+               where (pc_air_data%air_data%smooth_order_levels(our_level)%array > 0)
+                  pc_air_data%air_data%smooth_order_levels(our_level)%array = 1
+               end where
+            end if
+         end do
+
+      else
+
+         call PCReset(pc_shell, ierr)
+         call PCReset_AIR_Shell(pc_shell, ierr)
+         call PCMarkNotSetUp_c(pc%v)      
+      end if
 
       ierr = 0
 

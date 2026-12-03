@@ -2,7 +2,7 @@ module air_mg_stats
 
    use petscksp
    use petsc_helper, only: get_nnzs_petsc_sparse, MatGetTypeEffective
-   use air_data_type, only: air_multigrid_data
+   use air_data_type, only: air_multigrid_data, c_smooth_data_needed
    use gmres_poly, only: compute_mf_gmres_poly_num_matvecs
 
 #include "petsc/finclude/petscksp.h"
@@ -54,8 +54,8 @@ module air_mg_stats
          if (mat_type/=MATSHELL) then         
             call get_nnzs_petsc_sparse(air_data%inv_A_ff(our_level), air_data%inv_A_ff_nnzs(our_level))                
          end if
-         ! Are we doing C point smoothing
-         if (air_data%options%any_c_smooths .AND. &
+         ! Do we hold the C point smoothing data
+         if (c_smooth_data_needed(air_data) .AND. &
                   .NOT. air_data%options%full_smoothing_up_and_down) then 
             
             call get_nnzs_petsc_sparse(air_data%A_cc(our_level), air_data%A_cc_nnzs(our_level))
@@ -344,8 +344,8 @@ module air_mg_stats
          if (.NOT. air_data%options%full_smoothing_up_and_down) then
             mat_storage_nnzs = mat_storage_nnzs + air_data%A_ff_nnzs(our_level)
             mat_storage_nnzs = mat_storage_nnzs + air_data%A_fc_nnzs(our_level)
-            ! If we are doing C point smoothing need the other matrices
-            if (air_data%options%any_c_smooths) then
+            ! If we hold the C point smoothing data we need the other matrices
+            if (c_smooth_data_needed(air_data)) then
                mat_storage_nnzs = mat_storage_nnzs + air_data%A_cc_nnzs(our_level)
                mat_storage_nnzs = mat_storage_nnzs + air_data%inv_A_cc_nnzs(our_level) 
                mat_storage_nnzs = mat_storage_nnzs + air_data%A_cf_nnzs(our_level)                 

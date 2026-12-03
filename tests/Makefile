@@ -1062,6 +1062,21 @@ run_tests_no_load_serial:
 	./pcair_option_changes -toggle_reuse_sparsity
 	./pcair_option_changes -toggle_reuse_sparsity -pc_air_reuse_sparsity
 	./pcair_option_changes -toggle_reuse_sparsity -pc_air_diag_update
+	@echo "Test changing the PCAIR smooth type after the setup without a reset, alternating with diagonal updates"
+	./pcair_smooth_type_switch -ksp_rtol $(KSP_RTOL)
+	./pcair_smooth_type_switch -ksp_rtol $(KSP_RTOL) -pc_air_matrix_free_polys -pc_air_inverse_type newton_adaptive \
+	 -pc_air_coarsest_inverse_type newton_adaptive -pc_air_diag_scale_polys -pc_air_coarsest_diag_scale_polys
+	@echo "Test storing and restoring the PCAIR F, C and coarse coefficients while changing the smooth type and diagonal"
+	./pcair_smooth_type_switch -ksp_rtol $(KSP_RTOL) -store_coeffs
+	./pcair_smooth_type_switch -ksp_rtol $(KSP_RTOL) -store_coeffs -nloops 3 -pc_air_matrix_free_polys \
+	 -pc_air_inverse_type newton_adaptive -pc_air_coarsest_inverse_type newton_adaptive -pc_air_coarsest_matrix_free_polys
+	./pcair_smooth_type_switch -ksp_rtol $(KSP_RTOL) -store_coeffs -pc_air_matrix_free_polys -pc_air_inverse_type newton \
+	 -pc_air_coarsest_inverse_type newton -pc_air_coarsest_matrix_free_polys -pc_air_coarsest_poly_order 30
+	@echo "Test changing the PCAIR smooth type with several smooths of each type and transposed solves"
+	./pcair_smooth_type_switch -ksp_rtol $(KSP_RTOL) -smooth_f ff -smooth_fc ffc -smooth_c cc -transpose
+	./pcair_smooth_type_switch -ksp_rtol $(KSP_RTOL) -smooth_f ff -smooth_fc fcf -transpose -store_coeffs -pc_air_matrix_free_polys
+	@echo "Test changing the PCAIR smooth type with reuse sparsity, which keeps the C point data through a rebuild"
+	./pcair_smooth_type_switch -ksp_rtol $(KSP_RTOL) -pc_air_reuse_sparsity
 	@echo "Test PCAIR with more levels than the default maximum number of levels"
 	./pcair_option_changes -complete_graph -m 18 -nsteps 2 -min_levels 310 -pc_air_max_levels 400 \
 	 -pc_air_a_drop 0 -pc_air_r_drop 0 -pc_air_ddc_its 0
@@ -1901,6 +1916,14 @@ else
 	@echo "Test turning PCAIR reuse sparsity on and off between setups on a pc that is already set up"
 	$(MPIEXEC) -n 3 ./pcair_option_changes -toggle_reuse_sparsity
 	$(MPIEXEC) -n 3 ./pcair_option_changes -toggle_reuse_sparsity -pc_air_diag_update
+	@echo "Test changing the PCAIR smooth type after the setup without a reset in parallel"
+	$(MPIEXEC) -n 3 ./pcair_smooth_type_switch -ksp_rtol $(KSP_RTOL) -m 30
+	$(MPIEXEC) -n 3 ./pcair_smooth_type_switch -ksp_rtol $(KSP_RTOL) -m 30 -pc_air_matrix_free_polys \
+	 -pc_air_coarsest_inverse_type newton_adaptive -pc_air_coarsest_matrix_free_polys
+	$(MPIEXEC) -n 3 ./pcair_smooth_type_switch -ksp_rtol $(KSP_RTOL) -m 30 -store_coeffs -pc_air_matrix_free_polys \
+	 -pc_air_inverse_type newton_adaptive -pc_air_coarsest_inverse_type newton_adaptive -pc_air_coarsest_matrix_free_polys
+	$(MPIEXEC) -n 3 ./pcair_smooth_type_switch -ksp_rtol $(KSP_RTOL) -m 30 -smooth_f ff -smooth_fc ffc -smooth_c cc -transpose
+	$(MPIEXEC) -n 3 ./pcair_smooth_type_switch -ksp_rtol $(KSP_RTOL) -m 30 -pc_air_reuse_sparsity
 	@echo "Test PCPFLAREINVSetPolyCoeffs leaves the inverse that is already built alone until the next setup"
 	$(MPIEXEC) -n 2 ./pflareinv_setcoeffs -pc_pflareinv_type arnoldi -pc_pflareinv_matrix_free
 	$(MPIEXEC) -n 2 ./pflareinv_setcoeffs -pc_pflareinv_type newton -pc_pflareinv_matrix_free
