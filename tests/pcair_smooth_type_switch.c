@@ -48,6 +48,10 @@ diagonal of the pmat changed in place and -pc_air_diag_update.\n\
 // Do we also compare transposed solves
 static PetscBool check_transpose = PETSC_FALSE;
 
+// The relative difference allowed from a reference: the same preconditioner reached through a
+// diagonal update and a switch can differ from a reference by rounding, which is large in single
+#define COMPARE_TOL PetscMax((PetscReal)1e-8, 1000 * PETSC_MACHINE_EPSILON)
+
 // Fills a nonsymmetric 2D advection-diffusion like five point stencil
 static PetscErrorCode FillMat(Mat A, PetscInt m)
 {
@@ -137,7 +141,7 @@ static PetscErrorCode CompareOne(KSP ksp, KSP ref, Vec b, Vec x, PetscBool trans
   PetscCall(VecNorm(x_ref, NORM_2, &norm_ref));
   PetscCall(VecAXPY(x_ref, -1.0, x));
   PetscCall(VecNorm(x_ref, NORM_2, &norm_diff));
-  PetscCheck(norm_diff <= 1e-8 * norm_ref, PETSC_COMM_WORLD, PETSC_ERR_PLIB, "%s gave a solution %.2e (relative) away from a PCAIR built with that smooth type", label, (double)(norm_diff / norm_ref));
+  PetscCheck(norm_diff <= COMPARE_TOL * norm_ref, PETSC_COMM_WORLD, PETSC_ERR_PLIB, "%s gave a solution %.2e (relative) away from a PCAIR built with that smooth type", label, (double)(norm_diff / norm_ref));
   PetscCall(VecDestroy(&x_ref));
   PetscFunctionReturn(PETSC_SUCCESS);
 }
@@ -185,7 +189,7 @@ static PetscErrorCode CompareFixed(KSP ksp, KSP ref, Vec b, Vec x, const char *l
   PetscCall(SolveFixed(ksp, b, x, 3, &rnorm));
   PetscCall(SolveFixed(ref, b, x, 3, &rnorm_ref));
   PetscCall(PetscPrintf(PETSC_COMM_WORLD, "%-36s residual %.6e, reference %.6e\n", label, (double)rnorm, (double)rnorm_ref));
-  PetscCheck(PetscAbsReal(rnorm - rnorm_ref) <= 1e-6 * rnorm_ref, PETSC_COMM_WORLD, PETSC_ERR_PLIB, "%s gave a different residual to a PCAIR built with that smooth type", label);
+  PetscCheck(PetscAbsReal(rnorm - rnorm_ref) <= COMPARE_TOL * rnorm_ref, PETSC_COMM_WORLD, PETSC_ERR_PLIB, "%s gave a different residual to a PCAIR built with that smooth type", label);
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
@@ -263,7 +267,7 @@ static PetscErrorCode CheckBlockSolves(Mat A, Vec diag_L, Vec diag_shifted, cons
     PetscCall(MatAXPY(X_ref, -1.0, X, SAME_NONZERO_PATTERN));
     PetscCall(MatNorm(X_ref, NORM_FROBENIUS, &norm_diff));
     PetscCall(PetscPrintf(PETSC_COMM_WORLD, "Block solve %-5s on %-6s relative difference to reference %.2e\n", types[k], shifted[k] ? "L + D" : "L", (double)(norm_diff / norm_ref)));
-    PetscCheck(norm_diff <= 1e-8 * norm_ref, PETSC_COMM_WORLD, PETSC_ERR_PLIB, "Block solve with smooth type %s differs from a PCAIR built with it", types[k]);
+    PetscCheck(norm_diff <= COMPARE_TOL * norm_ref, PETSC_COMM_WORLD, PETSC_ERR_PLIB, "Block solve with smooth type %s differs from a PCAIR built with it", types[k]);
   }
 
   PetscCall(MatDiagonalSet(A, diag_L, INSERT_VALUES));
