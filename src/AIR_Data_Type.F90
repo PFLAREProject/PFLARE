@@ -379,6 +379,14 @@ module air_data_type
 
       ! The number of smooths we do on each level
       type(int_vec_array), allocatable, dimension(:)     :: smooth_order_levels
+      ! Were the F smooths on this level cut to one iteration because Aff is diagonal
+      ! Kept so the smooth type can be changed after the setup without a reset
+      logical, allocatable, dimension(:)                 :: one_f_smooth_levels
+      ! Does the hierarchy hold the C point smoothing data (A_cc, A_cf and the inverse of A_cc)
+      ! This stays set if the smooth type is changed to one without C smooths after the setup,
+      ! so the C data is still built and updated and C smooths can be switched back on
+      ! without a reset. Only a full reset clears it
+      logical :: c_smooth_data = .FALSE.
 
       ! The coarsest grid is stored in coarse_matrix(no_levels) and this is the 
       ! GMRES polynomial data for the coarsest grid solver
@@ -516,5 +524,21 @@ module air_data_type
    contains
 
 ! -------------------------------------------------------------------------------------------------------------------------------
-      
+
+   logical function c_smooth_data_needed(air_data)
+
+      ! Do we build (and keep up to date) the C point smoothing data in a setup or update
+      ! Either the smooth type has C smooths, or the hierarchy already holds the C data
+      ! from an earlier setup and the smooth type was changed without a reset
+
+      ! ~~~~~~
+      type(air_multigrid_data), intent(in) :: air_data
+      ! ~~~~~~
+
+      c_smooth_data_needed = air_data%options%any_c_smooths .OR. air_data%c_smooth_data
+
+   end function c_smooth_data_needed
+
+! -------------------------------------------------------------------------------------------------------------------------------
+
 end module air_data_type

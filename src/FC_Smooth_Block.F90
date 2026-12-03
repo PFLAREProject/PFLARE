@@ -2,7 +2,7 @@ module fc_smooth_block
 
    use petscksp
    use c_petsc_interfaces, only: mat_iscopy_local_kokkos
-   use air_data_type, only: air_multigrid_data
+   use air_data_type, only: air_multigrid_data, c_smooth_data_needed
    use petsc_helper, only: kokkos_debug, MatGetTypeEffective
    use matshell_data_type, only: mat_ctxtype, attach_mat_product
    use gmres_poly_apply, only: shell_poly_block_apply
@@ -184,7 +184,7 @@ module fc_smooth_block
       ! We only need the extra coarse blocks if we're C point smoothing, in the
       ! same way as the extra temp_vecs_coarse
       n_coarse = 1
-      if (air_data%options%any_c_smooths) n_coarse = size(air_data%block_temp_coarse)
+      if (c_smooth_data_needed(air_data)) n_coarse = size(air_data%block_temp_coarse)
 
       ! Now create any of the blocks we need that don't exist
       do our_level = 1, air_data%no_levels - 1
@@ -236,44 +236,42 @@ module fc_smooth_block
       ! just been (re)built - the products stay attached until the scratch is
       ! destroyed, and the scratch outlives every operator it references only
       ! briefly (destroy_air_block_temps runs first in reset_air_data)
+      ! The products follow the data the hierarchy holds rather than the current
+      ! smooth type, as the smooth type can change after the scratch is built
+      ! without a reset (see PCAIRSetSmoothType)
 
       ! ~~~~~~
       type(air_multigrid_data), intent(inout) :: air_data
       integer, intent(in)                     :: our_level
       PetscErrorCode, intent(inout)           :: ierr
 
-      logical :: any_f_smooths, any_c_smooths
       MatType :: inv_type
       ! ~~~~~~
 
-      any_f_smooths = any(air_data%smooth_order_levels(our_level)%array > 0)
-      any_c_smooths = any(air_data%smooth_order_levels(our_level)%array < 0)
+      ! The F point smoothing data is always built, so its products always are
+      ! A_ff * x_f - computed every F richardson iteration
+      call attach_mat_product(air_data%A_ff(our_level), &
+               air_data%block_temp_fine(AIR_MAT_SOL)%array(our_level), .FALSE., &
+               air_data%block_temp_fine(AIR_MAT_RESIDUAL)%array(our_level), ierr)
 
-      if (any_f_smooths) then
+      ! A_fc * x_c - computed once per F smooth
+      call attach_mat_product(air_data%A_fc(our_level), &
+               air_data%block_temp_coarse(AIR_MAT_SOL)%array(our_level), .FALSE., &
+               air_data%block_temp_fine(AIR_MAT_OFF_DIAG)%array(our_level), ierr)
 
-         ! A_ff * x_f - computed every F richardson iteration
-         call attach_mat_product(air_data%A_ff(our_level), &
-                  air_data%block_temp_fine(AIR_MAT_SOL)%array(our_level), .FALSE., &
-                  air_data%block_temp_fine(AIR_MAT_RESIDUAL)%array(our_level), ierr)
-
-         ! A_fc * x_c - computed once per F smooth
-         call attach_mat_product(air_data%A_fc(our_level), &
-                  air_data%block_temp_coarse(AIR_MAT_SOL)%array(our_level), .FALSE., &
-                  air_data%block_temp_fine(AIR_MAT_OFF_DIAG)%array(our_level), ierr)
-
-         ! The assembled (or diagonal) inverses are applied with a product too -
-         ! the matrix-free matshells go through the blockwise shell apply instead
-         ! and never have a product attached. An assembled inverse kept as device
-         ! data (a raw shell) counts as assembled, it does the dense product itself
-         call MatGetTypeEffective(air_data%inv_A_ff(our_level), inv_type, ierr)
-         if (inv_type /= MATSHELL) then
-            call attach_mat_product(air_data%inv_A_ff(our_level), &
-                     air_data%block_temp_fine(AIR_MAT_RESIDUAL)%array(our_level), .FALSE., &
-                     air_data%block_temp_fine(AIR_MAT_TEMP)%array(our_level), ierr)
-         end if
+      ! The assembled (or diagonal) inverses are applied with a product too -
+      ! the matrix-free matshells go through the blockwise shell apply instead
+      ! and never have a product attached. An assembled inverse kept as device
+      ! data (a raw shell) counts as assembled, it does the dense product itself
+      call MatGetTypeEffective(air_data%inv_A_ff(our_level), inv_type, ierr)
+      if (inv_type /= MATSHELL) then
+         call attach_mat_product(air_data%inv_A_ff(our_level), &
+                  air_data%block_temp_fine(AIR_MAT_RESIDUAL)%array(our_level), .FALSE., &
+                  air_data%block_temp_fine(AIR_MAT_TEMP)%array(our_level), ierr)
       end if
 
-      if (any_c_smooths) then
+      ! The C point smoothing data is only there if it was built
+      if (air_data%allocated_matrices_A_cc(our_level)) then
 
          ! A_cc * x_c - computed every C richardson iteration
          call attach_mat_product(air_data%A_cc(our_level), &

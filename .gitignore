@@ -68,6 +68,7 @@ tests/leja_ordering
 tests/newton_root_clustering
 tests/reuse_preconditioner
 tests/pcair_option_changes
+tests/pcair_smooth_type_switch
 tests/pflareinv_setcoeffs
 tests/pflareinv_empty_rows
 tests/long_rows

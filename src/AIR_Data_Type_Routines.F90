@@ -75,6 +75,7 @@ module air_data_type_routines
       allocate(air_data%allocated_coarse_matrix(air_data%options%max_levels))   
       
       allocate(air_data%smooth_order_levels(air_data%options%max_levels))      
+      allocate(air_data%one_f_smooth_levels(air_data%options%max_levels))
 
       ! Temporary vectors
       allocate(air_data%temp_vecs_fine(1)%array(air_data%options%max_levels))
@@ -117,6 +118,8 @@ module air_data_type_routines
       air_data%repartitioned = .FALSE.
       air_data%allocated_matrices_A_cc = .FALSE. 
       air_data%allocated_coarse_matrix = .FALSE.
+      air_data%one_f_smooth_levels = .FALSE.
+      air_data%c_smooth_data = .FALSE.
      
    end subroutine create_air_data    
 
@@ -177,6 +180,10 @@ module air_data_type_routines
 
       ! Any diagonal update is relative to the hierarchy we are about to throw away
       call destroy_diag_update_data(air_data)
+
+      ! The next setup only builds the C point smoothing data if the smooth type has C smooths
+      ! When reusing we keep building it, as the reused data has to stay consistent
+      if (.NOT. reuse) air_data%c_smooth_data = .FALSE.
 
       ! Use if this data structure is allocated to determine if we setup anything
       if (allocated(air_data%allocated_matrices_A_ff)) then
@@ -543,6 +550,7 @@ module air_data_type_routines
             end if
          end do
          deallocate(air_data%smooth_order_levels)         
+         deallocate(air_data%one_f_smooth_levels)
     
          deallocate(air_data%temp_vecs(1)%array)
          deallocate(air_data%temp_vecs_fine(1)%array)

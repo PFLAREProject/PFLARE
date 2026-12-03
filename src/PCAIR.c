@@ -2218,6 +2218,12 @@ PETSC_EXTERN PetscErrorCode PCAIRSetMaxLubySteps(PC pc, PetscInt input_int)
   combination, not only `ff`, `fc`, or `fcf`. The pattern may be at most 10 characters long; longer patterns
   generate an error.
 
+  Changing the smooth type after the hierarchy has been built does not rebuild it if the hierarchy already holds
+  everything the new type needs: F or C smooths can always be dropped (e.g., `fc` to `f`), and C smooths added back
+  if the hierarchy was built with them. The C point data then stays in the hierarchy and is kept up to date by any
+  diagonal update (see `PCAIRSetDiagUpdate()`), until a full rebuild. Adding C smooths to a hierarchy built without
+  them rebuilds it on the next `PCSetUp()`.
+
 .seealso: [](ch_ksp), `PCAIR`, `PCAIRGetSmoothType()`, `PCAIRSetInverseType()`, `PCAIRSetFullSmoothingUpAndDown()`
 @*/
 PETSC_EXTERN PetscErrorCode PCAIRSetSmoothType(PC pc, const char* input_string)

@@ -20,7 +20,7 @@ module air_mg_setup
          start_approximate_inverse, finish_approximate_inverse, reset_inverse_mat, &
          destroy_matrix_reuse, inverse_type_is_polynomial, repoint_mf_poly_inverse
    use timers, only: timer_start, timer_finish, timer_time, print_timers
-   use air_data_type, only: air_multigrid_data, REUSE_MAT_ACTIVE, REUSE_IS_ACTIVE
+   use air_data_type, only: air_multigrid_data, REUSE_MAT_ACTIVE, REUSE_IS_ACTIVE, c_smooth_data_needed
    use air_mg_stats, only: print_stats
    use fc_smooth, only: create_VecISCopyLocalWrapper, create_smooth_temp_vecs, mg_FC_point_richardson, mg_coarse_shell_apply, &
          mg_smooth_shell_apply, mg_coarse_shell_apply_transpose, mg_smooth_shell_apply_transpose, &
@@ -459,6 +459,7 @@ module air_mg_setup
             allocate(air_data%smooth_order_levels(our_level)%array(size(air_data%options%smooth_order)))
          end if
          air_data%smooth_order_levels(our_level)%array = air_data%options%smooth_order
+         air_data%one_f_smooth_levels(our_level) = .FALSE.
 
          call timer_start(TIMER_ID_AIR_EXTRACT)             
 
@@ -627,6 +628,7 @@ module air_mg_setup
                   .NOT. air_data%options%full_smoothing_up_and_down) then
 
                ! Any F smooths we just make 1 iteration
+               air_data%one_f_smooth_levels(our_level) = .TRUE.
                do i_loc = 1, size(air_data%options%smooth_order)
                   if (air_data%smooth_order_levels(our_level)%array(i_loc) > 0) then
                      air_data%smooth_order_levels(our_level)%array(i_loc) = 1
@@ -680,7 +682,7 @@ module air_mg_setup
          ! ~~~~~~~~~
          ! If we're doing C-point smoothing we may have a gmres polynomial on C points
          ! ~~~~~~~~~
-         if (air_data%options%any_c_smooths .AND. &
+         if (c_smooth_data_needed(air_data) .AND. &
                   .NOT. air_data%options%full_smoothing_up_and_down) then                  
                   
             ! The C point options default to the F point values if unset (-1)
@@ -1073,9 +1075,10 @@ module air_mg_setup
 
          ! ~~~~~~~~~~~~~~
 
-         if (air_data%options%any_c_smooths .AND. &
+         if (c_smooth_data_needed(air_data) .AND. &
                   .NOT. air_data%options%full_smoothing_up_and_down) then          
             air_data%allocated_matrices_A_cc(our_level) = .TRUE.
+            air_data%c_smooth_data = .TRUE.
          end if         
 
          ! ~~~~~~~~~~~~         

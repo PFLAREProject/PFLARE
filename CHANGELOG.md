@@ -23,6 +23,9 @@ for earlier changes please see the git history.
   twice, giving far fewer reductions and a more accurate basis at high order,
   particularly with `newton_adaptive`
 - `-ksp_view` now shows how many roots a Newton basis GMRES polynomial applies
+- `PCAIRSetSmoothType` no longer rebuilds the hierarchy when it already holds what the
+  new smooth type needs, so a hierarchy built with `fc` can switch to `f` and back
+  between solves (e.g., alternating with diagonal updates)
 - Much faster PCAIR setup with Kokkos on GPUs, from faster device kernels and
   keeping most of the setup's intermediate matrices as device data; results are
   unchanged or change only by rounding, except the DDC ratios now match the CPU

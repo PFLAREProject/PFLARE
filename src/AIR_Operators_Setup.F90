@@ -18,7 +18,7 @@ module air_operators_setup
          PFLARE_MINUS_ONE, PFLARE_PTAP_FILL, PFLAREINV_SAI, PFLAREINV_ISAI, PFLAREINV_ARNOLDI
    use cf_splitting, only: CF_PMISR_DDC, CF_DIAG_DOM, CF_PMIS
    use timers, only: timer_start, timer_finish
-   use air_data_type, only: air_multigrid_data, REUSE_MAT_ACTIVE, REUSE_IS_ACTIVE
+   use air_data_type, only: air_multigrid_data, REUSE_MAT_ACTIVE, REUSE_IS_ACTIVE, c_smooth_data_needed
    use grid_transfer, only: generate_one_point_with_one_entry_from_sparse, &
          compute_P_from_W, compute_R_from_Z, generate_one_point_P_from_sparse, compute_R_from_A_diag, &
          compute_R_from_raw_Z
@@ -316,7 +316,7 @@ module air_operators_setup
       ! ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
       ! If we are doing C point smoothing then we need to pull out Acc 
       ! ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~        
-      if (air_data%options%any_c_smooths .AND. .NOT. air_data%options%full_smoothing_up_and_down) then
+      if (c_smooth_data_needed(air_data) .AND. .NOT. air_data%options%full_smoothing_up_and_down) then
 
          ! Only reuse when coarse matrix structure is stable (amount>=2 stores MAT_RAP_DROP)
          if (air_data%allocated_matrices_A_cc(our_level) .AND. &
@@ -387,7 +387,7 @@ module air_operators_setup
                raw_shell = raw_shells_fc_ok(air_data))
          ! If R can be built straight from A, A_cf is only needed for C smoothing
          ! If the Aff inverse turns out not to be diagonal, A_cf is extracted when Z is built
-         if (air_data%options%any_c_smooths .OR. &
+         if (c_smooth_data_needed(air_data) .OR. &
                .NOT. r_from_a_diag_possible(input_mat, our_level, air_data)) then
             call MatCreateSubMatrixWrapper(input_mat, &
                   air_data%IS_coarse_index(our_level), air_data%IS_fine_index(our_level), MAT_INITIAL_MATRIX, &
@@ -1150,7 +1150,7 @@ module air_operators_setup
       end if
 
       ! Delete temporary if not reusing
-      if (.NOT. air_data%options%any_c_smooths .AND. .NOT. air_data%options%reuse_sparsity) then      
+      if (.NOT. c_smooth_data_needed(air_data) .AND. .NOT. air_data%options%reuse_sparsity) then      
          call MatDestroy(air_data%A_cf(our_level), ierr)       
       end if      
       
@@ -1287,7 +1287,7 @@ module air_operators_setup
       ! ~~~~~~~~~~~
       ! If we are doing C-point smoothing, finish the comms
       ! ~~~~~~~~~~~
-      if (air_data%options%any_c_smooths .AND. &
+      if (c_smooth_data_needed(air_data) .AND. &
                .NOT. air_data%options%full_smoothing_up_and_down) then      
 
          call timer_start(TIMER_ID_AIR_INVERSE)           

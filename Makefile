@@ -210,6 +210,7 @@ export TEST_TARGETS = ex12f \
 		  ilu_factors \
 		  reuse_preconditioner \
 		  pcair_option_changes \
+		  pcair_smooth_type_switch \
 		  pflareinv_setcoeffs \
 		  pflareinv_empty_rows \
 		  long_rows \

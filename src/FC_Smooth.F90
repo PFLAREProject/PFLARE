@@ -4,7 +4,7 @@ module fc_smooth
    use c_petsc_interfaces, only: create_VecISCopyLocal_kokkos, &
          set_VecISCopyLocal_kokkos_our_level, &
          destroy_VecISCopyLocal_kokkos, VecISCopyLocal_kokkos
-   use air_data_type, only: air_multigrid_data
+   use air_data_type, only: air_multigrid_data, c_smooth_data_needed
    use petsc_helper, only: generate_identity_rect, generate_identity_is, kokkos_debug, vec_create_sized_device
    use matshell_data_type, only: mat_ctxtype
    use pflare_parameters, only: PFLARE_TOL_MATFREE_13, PFLARE_MINUS_ONE, PFLARE_ZERO, &
@@ -216,7 +216,7 @@ module fc_smooth
       ! The transposed smooth and residual don't need any more than the
       ! forward ones do
       n_coarse = 1
-      if (air_data%options%any_c_smooths .AND. &
+      if (c_smooth_data_needed(air_data) .AND. &
                .NOT. air_data%options%full_smoothing_up_and_down) n_coarse = 4
 
       ! Create the pools with the comm and vec type the matrices use

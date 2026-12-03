@@ -1,7 +1,7 @@
 module air_diagonal_update
 
    use petscksp
-   use air_data_type, only: air_multigrid_data, REUSE_MAT_ACTIVE
+   use air_data_type, only: air_multigrid_data, REUSE_MAT_ACTIVE, c_smooth_data_needed
    use gmres_poly_data_type, only: gmres_poly_data
    use pflare_parameters, only: MAT_INV_AFF, MAT_INV_ACC, PFLARE_ONE, PFLARE_MINUS_ONE, PFLARE_HALF, &
          TIMER_ID_AIR_SETUP, TIMER_ID_AIR_INVERSE, TIMER_ID_AIR_EXTRACT, TIMER_ID_AIR_RESTRICT, &
@@ -297,7 +297,7 @@ module air_diagonal_update
       no_levels = air_data%no_levels
 
       allocate(air_data%diag_update_base_aff(no_levels))
-      if (air_data%options%any_c_smooths) then
+      if (c_smooth_data_needed(air_data)) then
          allocate(air_data%diag_update_base_acc(no_levels - 1))
       end if
 
@@ -309,7 +309,7 @@ module air_diagonal_update
          call MatGetDiagonal(air_data%A_ff(our_level), air_data%diag_update_base_aff(our_level), ierr)
 
          ! Baseline diagonal of A_cc
-         if (air_data%options%any_c_smooths) then
+         if (c_smooth_data_needed(air_data)) then
             if (air_data%allocated_matrices_A_cc(our_level)) then
                call MatCreateVecs(air_data%A_cc(our_level), PETSC_NULL_VEC, &
                         air_data%diag_update_base_acc(our_level), ierr)
