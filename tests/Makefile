@@ -543,6 +543,12 @@ run_tests_no_load_short_serial:
 	-dm_plex_filename data/annulus_twisted.msh -verify_solution	  
 #
 	@echo ""
+	@echo "Test the advection-diffusion finite difference matrix keeps both stencils in 2D"
+	./adv_diff_fd -alpha 1.0 -da_grid_x 5 -da_grid_y 5 -pc_type air -ksp_max_it 5
+	@echo "Test the advection-diffusion finite difference matrix keeps both stencils in 3D"
+	./adv_diff_fd -dim 3 -alpha 1.0 -da_grid_x 4 -da_grid_y 4 -da_grid_z 4 -pc_type air -ksp_max_it 5
+#
+	@echo ""
 	@echo "Test AIRG with GMRES polynomials for 2D finite difference stencil"
 	./adv_diff_fd -u 0 -v 0 -alpha 1.0 -da_grid_x 8 -da_grid_y 8 -pc_type air -ksp_max_it 5
 	@echo "Test AIRG with GMRES polynomials Arnoldi basis for 2D finite difference stencil"
