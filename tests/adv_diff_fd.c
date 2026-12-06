@@ -171,6 +171,10 @@ int main(int argc,char **argv)
   // Create empty matrix and vectors
   PetscCall(DMCreateMatrix(da, &A));
   PetscCall(MatSetOption(A,MAT_IGNORE_ZERO_ENTRIES ,PETSC_TRUE));
+  // With DMSetMatrixPreallocateOnly, DMCreateMatrix leaves MAT_SORTED_FULL set, which makes every
+  // MatSetValues call on a sequential matrix replace the whole row. ComputeMat adds the diffusion
+  // and advection stencils to a row in separate calls, so turn it off
+  PetscCall(MatSetOption(A, MAT_SORTED_FULL, PETSC_FALSE));
   PetscCall(DMCreateGlobalVector(da, &x));
   PetscCall(PetscObjectSetName((PetscObject)x, "adv_diff"));
   PetscCall(DMCreateGlobalVector(da, &b));
@@ -296,6 +300,19 @@ int main(int argc,char **argv)
 
   // Compute our matrix
   PetscCall(ComputeMat(da, A, dim, u, v, w, L_x, L_y, L_z, alpha, adv_nondim, curved_velocity, unit_velocity));
+  // With diffusion every interior row must hold the full 5/7 point stencil and every
+  // boundary row is a dirichlet row, so check no part of the stencil was lost in assembly
+  if (alpha != 0.0) {
+    PetscInt M_g, N_g, P_g, n_interior, nz_expected;
+    MatInfo  info;
+    PetscCall(DMDAGetInfo(da, NULL, &M_g, &N_g, &P_g, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL));
+    n_interior = (M_g - 2) * (N_g - 2) * (dim == 3 ? (P_g - 2) : 1);
+    nz_expected = n_interior * (2 * dim + 1) + (M_g * N_g * (dim == 3 ? P_g : 1) - n_interior);
+    PetscCall(MatGetInfo(A, MAT_GLOBAL_SUM, &info));
+    PetscCheck((PetscInt)info.nz_used == nz_expected, PETSC_COMM_WORLD, PETSC_ERR_PLIB,
+               "Assembled matrix has %" PetscInt_FMT " nonzeros but the stencil needs %" PetscInt_FMT,
+               (PetscInt)info.nz_used, nz_expected);
+  }
   // This will compress out the extra memory
   PetscCall(MatDuplicate(A, MAT_COPY_VALUES, &A_temp));
   PetscCall(MatDestroy(&A));
