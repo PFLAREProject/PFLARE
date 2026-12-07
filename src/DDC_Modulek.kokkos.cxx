@@ -8,14 +8,19 @@
 
 //------------------------------------------------------------------------------------------------------------------------
 
-// The (zero-based) bin of a diagonal dominance ratio, with n_bins bins between 0 and 1
-// The top bin also takes ratios above one, along with negative or NaN ratios
+// The (zero-based) bin of a diagonal dominance ratio, with n_bins - 1 bins between 0 and 1
+// and a ratio of exactly 1 going in the last of those bins
+// The top bin takes the ratios greater than 1, along with negative or NaN ratios
+// Those rows are not diagonally dominant and we always swap all of them
 // We test in floating point first so we never convert NaN or a huge value to an int
 KOKKOS_INLINE_FUNCTION int ddc_bin(const PetscReal ratio, const int n_bins)
 {
-   // This is done in PetscReal so that in single precision we get the same bin as the cpu version
-   const PetscReal scaled = ratio * PetscReal(n_bins);
-   if (scaled >= 0 && scaled < PetscReal(n_bins - 1)) return int(floor(scaled));
+   if (ratio >= 0 && ratio <= 1)
+   {
+      // This is done in PetscReal so that in single precision we get the same bin as the cpu version
+      const int bin = int(floor(ratio * PetscReal(n_bins - 1)));
+      return bin < n_bins - 2 ? bin : n_bins - 2;
+   }
    return n_bins - 1;
 }
 
@@ -157,7 +162,7 @@ PETSC_INTERN void ddc_kokkos(Mat *input_mat, const PetscReal fraction_swap, cons
       else
       {
          // Create device memory for bins
-         auto dom_bins_d = PetscIntKokkosView("dom_bins_d", 1000);
+         auto dom_bins_d = PetscIntKokkosView("dom_bins_d", 1001);
          Kokkos::deep_copy(exec, dom_bins_d, 0);
          const int n_bins = dom_bins_d.extent(0);
 
@@ -200,11 +205,13 @@ PETSC_INTERN void ddc_kokkos(Mat *input_mat, const PetscReal fraction_swap, cons
 
          // We swap every row in the bins above bin_boundary, and then only as many rows
          // from bin_boundary itself as we need to swap search_size rows in total
-         // We never swap more than search_size rows, so we can never swap every F point
-         // (unless the fraction asks for that), e.g., if every row has the same ratio
-         // they are all in one bin
+         // Unless they have a ratio greater than 1, we never swap more than search_size rows,
+         // so we can never swap every F point (unless the fraction asks for that), e.g., if
+         // every row has the same ratio they are all in one bin
+         // We always swap all the rows with a ratio greater than 1 (the top bin), even if
+         // that is more than search_size rows
          const int64_t bin_count = sum_upto - sum_below;
-         const int64_t bin_swap = search_size - (sum_all - sum_upto);
+         const int64_t bin_swap = (bin_boundary == n_bins - 1) ? bin_count : search_size - (sum_all - sum_upto);
 
          // If we have fewer than search_size rows that aren't just a diagonal entry
          // then we swap all of them
