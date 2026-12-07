@@ -13,8 +13,9 @@
 // We test in floating point first so we never convert NaN or a huge value to an int
 KOKKOS_INLINE_FUNCTION int ddc_bin(const PetscReal ratio, const int n_bins)
 {
-   const double scaled = ratio * double(n_bins);
-   if (scaled >= 0.0 && scaled < double(n_bins - 1)) return int(floor(scaled));
+   // This is done in PetscReal so that in single precision we get the same bin as the cpu version
+   const PetscReal scaled = ratio * PetscReal(n_bins);
+   if (scaled >= 0 && scaled < PetscReal(n_bins - 1)) return int(floor(scaled));
    return n_bins - 1;
 }
 
