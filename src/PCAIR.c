@@ -2121,7 +2121,7 @@ PETSC_EXTERN PetscErrorCode PCAIRSetDDCIts(PC pc, PetscInt input_int)
 - input_real - the local fraction of F points to convert to C points (at most 1), or (if negative) minus the diagonal-dominance ratio threshold
 
   Options Database Key:
-. -pc_air_ddc_fraction fraction - local fraction of F points converted to C by diagonal dominance; if negative, convert any row whose diagonal-dominance ratio is less than the absolute value; defaults to 0.1
+. -pc_air_ddc_fraction fraction - local fraction of F points converted to C by diagonal dominance; if negative, convert any row whose diagonal-dominance ratio is greater than or equal to the absolute value; defaults to 0.1
 
   Level: advanced
 

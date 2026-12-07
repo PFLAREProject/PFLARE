@@ -24,9 +24,12 @@ module ddc_module
       ! Flips the F definitions to C based on least diagonally dominant local rows
       ! If fraction_swap = 0 this does nothing
       ! If fraction_swap < 0 it uses abs(fraction_swap) to be a threshold 
-      !  for swapping C to F based on row-wise diagonal dominance (ie alpha_diag)
-      ! If fraction_swap > 0 it uses fraction_swap as the local fraction of worst C points to swap to F
-      !  though it won't hit that fraction exactly as we bin the diag dom ratios for speed, it will be close to the fraction
+      !  for swapping F to C based on row-wise diagonal dominance (ie alpha_diag)
+      ! If fraction_swap > 0 it uses fraction_swap as the local fraction of worst F points to swap to C
+      !  We bin the diag dom ratios for speed rather than sort and swap every row in the bin that
+      !  the fraction lands in and above, so it can swap more than the fraction, e.g., if many
+      !  rows have the same ratio. If that would swap every local F point, we only swap the fraction,
+      !  along with every row with a ratio greater than 1
 
       ! ~~~~~~
       type(tMat), target, intent(in)      :: input_mat
@@ -189,9 +192,12 @@ module ddc_module
       ! Flips the F definitions to C based on least diagonally dominant local rows
       ! If fraction_swap = 0 this does nothing
       ! If fraction_swap < 0 it uses abs(fraction_swap) to be a threshold
-      !  for swapping C to F based on row-wise diagonal dominance (ie alpha_diag)
-      ! If fraction_swap > 0 it uses fraction_swap as the local fraction of worst C points to swap to F
-      !  though it won't hit that fraction exactly as we bin the diag dom ratios for speed, it will be close to the fraction
+      !  for swapping F to C based on row-wise diagonal dominance (ie alpha_diag)
+      ! If fraction_swap > 0 it uses fraction_swap as the local fraction of worst F points to swap to C
+      !  We bin the diag dom ratios for speed rather than sort and swap every row in the bin that
+      !  the fraction lands in and above, so it can swap more than the fraction, e.g., if many
+      !  rows have the same ratio. If that would swap every local F point, we only swap the fraction,
+      !  along with every row with a ratio greater than 1
       !
       ! When Aff is present and the trigger path runs, the halo scatters inside
       ! pmisr_existing_measure_implicit_transpose use Aff's own mult PetscSF
@@ -214,6 +220,8 @@ module ddc_module
       PetscInt :: input_row_start, input_row_end_plus_one
       PetscInt :: idx, search_size, fine_size, frac_size
       integer :: bin_sum, bin_boundary, bin, errorcode
+      PetscInt :: swap_count, bin_count, bin_swap, bin_seen, above_one_count, cap_size, cap_sum
+      logical :: cap_swap
       integer :: max_luby_steps
       PetscErrorCode :: ierr
       PetscReal, dimension(:), allocatable :: diag_dom_ratio_measure
@@ -404,15 +412,15 @@ module ddc_module
          end do      
       
          ! Do a fixed alpha_diag
+         cap_swap = .FALSE.
          if (fraction_swap< 0) then    
             swap_dom_val = -fraction_swap
 
          ! Otherwise swap everything bigger than a fixed fraction
          else
 
-            ! In order to reduce the size of the sort required, we have binned the entries into 1000 bins
+            ! Rather than do any type of sort, we have binned the entries into 1000 bins
             ! Let's count backwards from the biggest entries to find which bin we know the nth_element is in
-            ! and then we only include those bins and higher into the sort
             bin_sum = 0
             do bin_boundary = size(dom_bins), 1, -1
                bin_sum = bin_sum + dom_bins(bin_boundary)
@@ -425,21 +433,99 @@ module ddc_module
             ! size of the bins is small
             swap_dom_val = real(bin_boundary-1, kind=kind(swap_dom_val))/real(size(dom_bins), kind=kind(swap_dom_val))
 
+            ! That can swap many more rows than search_size, if many rows are in the same bin
+            ! If it would swap every local F point, e.g., if every row has the same ratio, 
+            ! we would be left with no local F points at all
+            ! In that case we only swap search_size rows instead
+            swap_count = 0
+            do ifree = 1, local_rows
+               if (diag_dom_ratio(ifree) == 0 .OR. diag_dom_ratio(ifree) < swap_dom_val) cycle
+               swap_count = swap_count + 1
+            end do
+            cap_swap = swap_count == local_rows .AND. search_size < local_rows
+
          end if
 
          ! Let's go and swap F points to C points
-         do ifree = 1, local_rows
+         if (.NOT. cap_swap) then
 
-            ! If this row only has a single diagonal entry, or is below the threshold we swap, skip
-            if (diag_dom_ratio(ifree) == 0 .OR. diag_dom_ratio(ifree) < swap_dom_val) cycle
+            do ifree = 1, local_rows
 
-            ! This is the actual numbering in A, rather than Aff
-            ! Careful here to minus away the row_start of A, not Aff, as cf_markers_local is as big as A
-            idx = is_pointer(ifree) - input_row_start + 1
+               ! If this row only has a single diagonal entry, or is below the threshold we swap, skip
+               if (diag_dom_ratio(ifree) == 0 .OR. diag_dom_ratio(ifree) < swap_dom_val) cycle
 
-            ! Swap by multiplying by -1
-            cf_markers_local(idx) = cf_markers_local(idx) * (-1)
-         end do
+               ! This is the actual numbering in A, rather than Aff
+               ! Careful here to minus away the row_start of A, not Aff, as cf_markers_local is as big as A
+               idx = is_pointer(ifree) - input_row_start + 1
+
+               ! Swap by multiplying by -1
+               cf_markers_local(idx) = cf_markers_local(idx) * (-1)
+            end do
+
+         ! Only swap search_size rows
+         else
+
+            ! The rows with a ratio greater than 1 are not diagonally dominant and we always
+            ! swap all of them, even if that is more than search_size rows
+            above_one_count = 0
+            do ifree = 1, local_rows
+               if (diag_dom_ratio(ifree) > 1) above_one_count = above_one_count + 1
+            end do
+
+            ! The number of rows we still have to swap with a ratio of 1 or less
+            cap_size = search_size - above_one_count
+
+            ! Count backwards again to find which bin the nth_element of those rows is in
+            ! The rows with a ratio greater than 1 are all in the top bin
+            ! If there are none left to swap, bin_boundary is above the top bin
+            bin_boundary = size(dom_bins) + 1
+            bin_count = 1
+            bin_swap = 0
+            if (cap_size > 0) then
+               cap_sum = 0
+               do bin_boundary = size(dom_bins), 1, -1
+                  bin_count = dom_bins(bin_boundary)
+                  if (bin_boundary == size(dom_bins)) bin_count = bin_count - above_one_count
+                  cap_sum = cap_sum + bin_count
+                  if (cap_sum .ge. cap_size) exit
+               end do
+               ! We swap every row in the bins above bin_boundary, and then only as many rows
+               ! from bin_boundary itself as we need to swap cap_size rows in total
+               bin_swap = cap_size - (cap_sum - bin_count)
+            end if
+            bin_seen = 0
+
+            do ifree = 1, local_rows
+
+               if (.NOT. diag_dom_ratio(ifree) > 1) then
+
+                  ! The same binning as above
+                  scaled_ratio = diag_dom_ratio(ifree) * size(dom_bins)
+                  if (scaled_ratio >= 0 .AND. scaled_ratio < size(dom_bins) - 1) then
+                     bin = floor(scaled_ratio) + 1
+                  else
+                     bin = size(dom_bins)
+                  end if
+
+                  if (bin < bin_boundary) cycle
+
+                  ! We don't sort within bin_boundary
+                  ! Instead we take bin_swap of its bin_count rows evenly spaced in the local ordering, 
+                  ! rather than the first bin_swap rows, so the rows we swap are not all next to each other
+                  if (bin == bin_boundary) then
+                     bin_seen = bin_seen + 1
+                     if (int(bin_seen, kind=8) * bin_swap / bin_count == int(bin_seen - 1, kind=8) * bin_swap / bin_count) cycle
+                  end if
+               end if
+
+               ! This is the actual numbering in A, rather than Aff
+               ! Careful here to minus away the row_start of A, not Aff, as cf_markers_local is as big as A
+               idx = is_pointer(ifree) - input_row_start + 1
+
+               ! Swap by multiplying by -1
+               cf_markers_local(idx) = cf_markers_local(idx) * (-1)
+            end do
+         end if
       end if
 
       call ISRestoreIndices(is_fine, is_pointer, ierr)

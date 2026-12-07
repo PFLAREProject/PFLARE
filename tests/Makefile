@@ -177,6 +177,12 @@ run_tests_load_serial:
 	./ex6_cf_splitting  -f data/mat_stream_2364
 #
 	@echo ""
+	@echo "Test PMISR DDC keeps F points when Aff is diagonal to round-off"
+	./ex6 -f data/annulus_rot_dg1 -b_in_f 0 -ksp_pc_side right -ksp_max_it 3
+	@echo "Test PMISR DDC only swaps the given fraction when every F point has the same diagonal dominance ratio"
+	./ex6 -f data/pairs_uniform_400 -b_in_f 0 -ksp_pc_side right -ksp_max_it 5
+#
+	@echo ""
 	@echo "Test AIRG with GMRES polynomials in indefinite problem with zero diagonals"
 	./ex6 -f data/e05r0100_petsc -b_in_f 0 -pc_air_a_drop 1e-3 -pc_air_inverse_type power -ksp_max_it 26
 	@echo "Test AIRG with Newton GMRES polynomials in indefinite problem with zero diagonals"
@@ -277,6 +283,11 @@ else
 #
 	@echo "Test AIRG with GMRES polynomials for hyperbolic streaming problem, matrix-free smoothing in C in parallel"
 	$(MPIEXEC) -n 2 ./ex6 -f data/mat_stream_2364 -pc_air_a_drop 1e-3 -pc_air_inverse_type power -pc_air_matrix_free_polys -ksp_max_it 5
+#
+	@echo "Test PMISR DDC keeps F points when Aff is diagonal to round-off in parallel"
+	$(MPIEXEC) -n 2 ./ex6 -f data/annulus_rot_dg1 -b_in_f 0 -ksp_pc_side right -ksp_max_it 3
+	@echo "Test PMISR DDC only swaps the given fraction when every F point has the same diagonal dominance ratio in parallel"
+	$(MPIEXEC) -n 2 ./ex6 -f data/pairs_uniform_400 -b_in_f 0 -ksp_pc_side right -ksp_max_it 5
 #
 	@echo "Test power basis GMRES polynomials order 10 matrix-free on the badly scaled market matrix problem bcsstk19 in parallel"
 	$(MPIEXEC) -n 2 ./ex6 -b_in_f 0 -f data/bcsstk19 -mat_partitioning_type current -pc_type pflareinv -pc_pflareinv_type power -pc_pflareinv_poly_order 10 -pc_pflareinv_matrix_free -ksp_norm_type unpreconditioned -ksp_max_it 25
