@@ -29,7 +29,8 @@ module ddc_module
       !  We bin the diag dom ratios for speed rather than sort, so the rows we swap from the bin 
       !  that the fraction lands in are not picked by their ratio
       !  Rows with only a diagonal entry are never swapped, so it can swap fewer than the fraction
-      !  Rows with a ratio greater than 1 are always swapped, so it can swap more than the fraction
+      !  If the fraction of the local F points is at least one row, then the rows with a ratio
+      !  greater than 1 are all swapped, so it can swap more than the fraction
 
       ! ~~~~~~
       type(tMat), target, intent(in)      :: input_mat
@@ -197,7 +198,8 @@ module ddc_module
       !  We bin the diag dom ratios for speed rather than sort, so the rows we swap from the bin 
       !  that the fraction lands in are not picked by their ratio
       !  Rows with only a diagonal entry are never swapped, so it can swap fewer than the fraction
-      !  Rows with a ratio greater than 1 are always swapped, so it can swap more than the fraction
+      !  If the fraction of the local F points is at least one row, then the rows with a ratio
+      !  greater than 1 are all swapped, so it can swap more than the fraction
       !
       ! When Aff is present and the trigger path runs, the halo scatters inside
       ! pmisr_existing_measure_implicit_transpose use Aff's own mult PetscSF
