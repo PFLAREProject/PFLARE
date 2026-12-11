@@ -177,6 +177,23 @@ module pcair_c_fortran_bindings
       call PCAIRGetProcessorAgglomFactor(pc, factor, ierr)
 
    end subroutine PCAIRGetProcessorAgglomFactor_c
+
+! -------------------------------------------------------------------------------------------------------------------------------
+
+   subroutine PCAIRGetProcessorAgglomType_c(pc_ptr, agglom_type) bind(C, name='PCAIRGetProcessorAgglomType_c')
+
+      ! ~~~~~~~~
+      integer(c_long_long), intent(inout) :: pc_ptr
+      integer(c_int), intent(out)         :: agglom_type
+
+      type(tPC)                  :: pc
+      PetscErrorCode         :: ierr
+      ! ~~~~~~~~
+
+      pc%v = pc_ptr
+      call PCAIRGetProcessorAgglomType(pc, agglom_type, ierr)
+
+   end subroutine PCAIRGetProcessorAgglomType_c
    
 ! -------------------------------------------------------------------------------------------------------------------------------
 
@@ -1260,6 +1277,23 @@ module pcair_c_fortran_bindings
       call PCAIRSetProcessorAgglomFactor(pc, factor, ierr)
 
    end subroutine PCAIRSetProcessorAgglomFactor_c
+
+! -------------------------------------------------------------------------------------------------------------------------------
+
+   subroutine PCAIRSetProcessorAgglomType_c(pc_ptr, agglom_type) bind(C, name='PCAIRSetProcessorAgglomType_c')
+
+      ! ~~~~~~~~
+      integer(c_long_long), intent(inout) :: pc_ptr
+      integer(c_int), value, intent(in)          :: agglom_type
+
+      type(tPC)                  :: pc
+      PetscErrorCode         :: ierr
+      ! ~~~~~~~~
+
+      pc%v = pc_ptr
+      call PCAIRSetProcessorAgglomType(pc, agglom_type, ierr)
+
+   end subroutine PCAIRSetProcessorAgglomType_c
    
 ! -------------------------------------------------------------------------------------------------------------------------------
 

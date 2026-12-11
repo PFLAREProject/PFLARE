@@ -2,11 +2,13 @@ module repartition
 
    use petscmat
    use c_petsc_interfaces, only: GenerateIS_ProcAgglomeration_c, &
-         MatPartitioning_c, MatMPICreateNonemptySubcomm_c
-   use petsc_helper, only: MatAXPYWrapper, MatGetNNZs_both
-   use pflare_parameters, only: PFLARE_ONE
+         MatPartitioning_c, MatMPICreateNonemptySubcomm_c, &
+         repartition_device_kokkos
+   use petsc_helper, only: MatAXPYWrapper, MatGetNNZs_both, MatGetTypeEffective, kokkos_debug
+   use pflare_parameters, only: PFLARE_ONE, AIR_PROC_AGGLOM_DEVICE
 
 #include "petsc/finclude/petscmat.h"
+#include "petscconf.h"
                 
    implicit none
    public
@@ -66,17 +68,46 @@ module repartition
    
 ! -------------------------------------------------------------------------------------------------------------------------------
 
-   subroutine calculate_repartition(input_mat, proc_stride, no_active_cores, simple, index)
+   logical function repartition_on_device(input_mat, agglom_type)
+
+      ! Does the device partitioner compute the repartitioning of this matrix
+      ! That needs the device type to be chosen and a Kokkos matrix (or a raw shell);
+      ! anything else goes through ParMETIS
+
+      ! ~~~~~~
+      type(tMat), intent(in)   :: input_mat
+      integer, intent(in)      :: agglom_type
+#if defined(PETSC_HAVE_KOKKOS)
+      MatType :: mat_type
+      PetscErrorCode :: ierr
+#endif
+      ! ~~~~~~
+
+      repartition_on_device = .FALSE.
+#if defined(PETSC_HAVE_KOKKOS)
+      if (agglom_type /= AIR_PROC_AGGLOM_DEVICE) return
+      call MatGetTypeEffective(input_mat, mat_type, ierr)
+      repartition_on_device = mat_type == MATMPIAIJKOKKOS
+#endif
+
+   end function repartition_on_device
+
+! -------------------------------------------------------------------------------------------------------------------------------
+
+   subroutine calculate_repartition(input_mat, proc_stride, no_active_cores, simple, agglom_type, index)
       
       ! Return an IS that represents a repartitioning of the matrix
       ! Simple being true is just processor aggregation to load balance
       ! partitions
+      ! agglom_type picks the partitioner: ParMETIS through PETSc, or our device partitioner
+      ! which reads a Kokkos matrix (or a raw shell) where it is
 
       ! ~~~~~~
       type(tMat), target, intent(in)      :: input_mat
       PetscInt, intent(in)                :: proc_stride
       PetscInt, intent(inout)             :: no_active_cores
       logical, intent(in)                 :: simple
+      integer, intent(in)                 :: agglom_type
       type(tIS), intent(out)              :: index
 
       ! Local
@@ -87,6 +118,9 @@ module repartition
       type(tMat) :: adj, input_transpose
       PetscInt :: local_size_is, start_is
       integer(c_long_long) :: A_array, index_array
+#if defined(PETSC_HAVE_KOKKOS)
+      integer(c_int) :: debug_int
+#endif
       PetscInt, parameter :: one=1, zero=0
 
       ! ~~~~~~  
@@ -114,6 +148,19 @@ module repartition
          ! Be careful of rounding!
          if (no_active_cores == 0) no_active_cores = 1
 
+#if defined(PETSC_HAVE_KOKKOS)
+         ! The device partitioner works straight from the matrix on the device
+         if (repartition_on_device(input_mat, agglom_type)) then
+
+            A_array = input_mat%v
+            debug_int = 0
+            if (kokkos_debug()) debug_int = 1
+            call repartition_device_kokkos(A_array, no_active_cores, proc_stride, debug_int, index_array)
+            index%v = index_array
+            return
+         end if
+#endif
+
          ! Have to symmetrize the input matrix or it won't work in parmetis
          ! as it expects a symmetric graph
          call MatTranspose(input_mat, MAT_INITIAL_MATRIX, input_transpose, ierr)
@@ -138,29 +185,32 @@ module repartition
 
 ! -------------------------------------------------------------------------------------------------------------------------------
 
-   subroutine MatMPICreateNonemptySubcomm(input_mat, on_subcomm, output_mat)
+   subroutine MatMPICreateNonemptySubcomm(input_mat, on_subcomm, root, output_mat)
       
       ! Just calls MatMPICreateNonemptySubcomm_c
+      ! root is the lowest rank of input_mat's comm that has rows
 
       ! ~~~~~~
       type(tMat), target, intent(in)      :: input_mat
       logical, intent(out)                :: on_subcomm
+      integer, intent(out)                :: root
       type(tMat), target, intent(inout)   :: output_mat
 
       integer(c_long_long) :: A_array, B_array
-      integer(c_int)       :: on_subcomm_int
+      integer(c_int)       :: on_subcomm_int, root_int
       integer              :: errorcode
       PetscErrorCode       :: ierr
 
       ! ~~~~~~  
 
       A_array = input_mat%v
-      ierr = MatMPICreateNonemptySubcomm_c(A_array, on_subcomm_int, B_array)
+      ierr = MatMPICreateNonemptySubcomm_c(A_array, on_subcomm_int, root_int, B_array)
       ! Don't carry on with a garbage B_array if petsc failed in the c routine
       if (ierr /= 0) then
          print *, "MatMPICreateNonemptySubcomm_c failed"
          call MPI_Abort(MPI_COMM_WORLD, MPI_ERR_OTHER, errorcode)
       end if
+      root = int(root_int)
       if (on_subcomm_int == 1) then
          on_subcomm = .TRUE.
       else

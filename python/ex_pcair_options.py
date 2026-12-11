@@ -135,6 +135,10 @@ check('lair_distance',   pflare.pcair_get_lair_distance(pc),   1)
 pflare.pcair_set_coarsest_inverse_type(pc, pflare.PFLAREINV_ARNOLDI)
 check('coarsest_inverse_type', pflare.pcair_get_coarsest_inverse_type(pc), pflare.PFLAREINV_ARNOLDI)
 
+pflare.pcair_set_processor_agglom_type(pc, pflare.AIR_PROC_AGGLOM_DEVICE)
+check('processor_agglom_type', pflare.pcair_get_processor_agglom_type(pc), pflare.AIR_PROC_AGGLOM_DEVICE)
+pflare.pcair_set_processor_agglom_type(pc, pflare.AIR_PROC_AGGLOM_PARMETIS)
+
 pflare.pcair_set_coarsest_poly_order(pc, 8)
 check('coarsest_poly_order', pflare.pcair_get_coarsest_poly_order(pc), 8)
 

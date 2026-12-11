@@ -1916,6 +1916,16 @@ run_tests_no_load_parallel:
 ifeq ($(PETSC_HAVE_MPIUNI),1)
 	@echo "No-load parallel tests skipped (PETSc configured without MPI)"
 else
+	@echo "Test processor agglomeration with the device partitioner in parallel"
+	$(MPIEXEC) -n 4 ./adv_diff_fd -da_grid_x 100 -da_grid_y 100 -pc_type air -ksp_rtol $(KSP_RTOL) -pc_air_processor_agglom \
+	 -pc_air_processor_agglom_type device
+	@echo "Test processor agglomeration with the device partitioner and coefficients calculated on subcomms in parallel"
+	$(MPIEXEC) -n 4 ./adv_diff_fd -da_grid_x 100 -da_grid_y 100 -pc_type air -ksp_rtol $(KSP_RTOL) -pc_air_processor_agglom \
+	 -pc_air_processor_agglom_type device -pc_air_subcomm -pc_air_inverse_type arnoldi \
+	 -pc_air_coarsest_subcomm -pc_air_coarsest_inverse_type newton
+	@echo "Test processor agglomeration with the device partitioner with upwind DG FEM in 2D with unstructured triangles in parallel"
+	$(MPIEXEC) -n 4 ./adv_dg_upwind -dm_plex_filename data/square_unstruc.msh -dm_refine 2 -pc_type air \
+	 -ksp_type richardson -ksp_norm_type unpreconditioned -ksp_rtol $(KSP_RTOL) -pc_air_processor_agglom -pc_air_processor_agglom_type device
 	@echo "Test multiple RHS block solve with a two-level composite PCPFLAREINV in parallel"
 	$(MPIEXEC) -n 2 ./adv_1d_multi_rhs -n 1000 -nrhs 5 -pc_pflareinv_type newton_composite -pc_pflareinv_poly_order 7 -pc_pflareinv_composite_outer_order 5
 	@echo "Test multiple RHS block solve with PCAIR with two-level composite smoothers and coarse grid solver in parallel"

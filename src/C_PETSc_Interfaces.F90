@@ -41,14 +41,28 @@ module c_petsc_interfaces
       end subroutine MatPartitioning_c         
  
    end interface  
+
+   interface
+
+      subroutine repartition_device_kokkos(A_array, n_parts, proc_stride, debug_int, index) &
+         bind(c, name="repartition_device_kokkos")
+         use iso_c_binding
+         integer(c_long_long) :: A_array
+         PetscInt, value :: n_parts
+         PetscInt :: proc_stride
+         integer(c_int), value :: debug_int
+         integer(c_long_long) :: index
+      end subroutine repartition_device_kokkos
+
+   end interface
    
    interface   
       
-      function MatMPICreateNonemptySubcomm_c(A_array, on_subcomm, B_array) &
+      function MatMPICreateNonemptySubcomm_c(A_array, on_subcomm, root, B_array) &
          bind(c, name="MatMPICreateNonemptySubcomm_c")
          use iso_c_binding
          integer(c_long_long) :: A_array
-         integer(c_int)       :: on_subcomm
+         integer(c_int)       :: on_subcomm, root
          integer(c_long_long) :: B_array
          PetscErrorCode       :: MatMPICreateNonemptySubcomm_c
       end function MatMPICreateNonemptySubcomm_c         

@@ -36,6 +36,14 @@ module pflare_parameters
    PetscEnum, parameter :: AIR_Z_LAIR_SAI  = 2
 
    ! --------------------------------------------------------
+   ! Partitioners for the processor agglomeration (PCAIRProcessorAgglomType)
+   ! --------------------------------------------------------
+   ! ParMETIS through PETSc, on the host
+   PetscEnum, parameter :: AIR_PROC_AGGLOM_PARMETIS = 0
+   ! Our device partitioner, for Kokkos matrices
+   PetscEnum, parameter :: AIR_PROC_AGGLOM_DEVICE   = 1
+
+   ! --------------------------------------------------------
    ! CF-splitting point markers
    ! --------------------------------------------------------
    integer, parameter :: C_POINT =  1

@@ -87,6 +87,8 @@ Once good convergence (and a scalable iteration count) has been achieved, the fo
 
 Processor agglomeration decreases the number of active MPI ranks on lower levels and enables repartitioning with ParMETIS. This is enabled with `-pc_air_processor_agglom` (on by default).
 
+The partitioner can be changed with `-pc_air_processor_agglom_type`. The default, `parmetis`, runs on the host. With Kokkos matrices `device` uses a partitioner in PFLARE that runs on the device and reads the coarse matrix where it is: it first merges whole MPI ranks into groups and then moves rows across the boundaries of the groups, balancing the non-zeros in each group.
+
 Repartitioning the coarse grids is important for performance. It improves the ratio of local to non-local work on lower levels, which directly affects the cost of both the matrix-matrix products in the setup and the matrix-vector products in the solve. Without repartitioning, the setup time can grow very quickly, as the matrix-matrix products used to compute the restrictor and coarse grid matrix become communication bound in the middle of the hierarchy.
 
 This is typically visible in the cost of SpGEMMs during the setup increasing considerably in the middle of the hierarchy. Using the option `-pc_air_print_stats_timings` outputs the cumulative timers across the setup and the Python script `tools/parse_pflare_output.py` can be used to extract timings from the saved terminal output.
@@ -186,6 +188,8 @@ Truncating the hierarchy (see above) reduces the total number of levels and henc
 In parallel, the processor agglomeration (through ParMETIS) can require considerable memory when repartitioning. Disabling it with `-pc_air_processor_agglom 0` reduces peak memory, but can increase the run time of the setup and solve.
 
 Instead of disabling it entirely, `-pc_air_processor_agglom_ratio` can control at what level it is first triggered. By lowering the value (e.g., `-pc_air_processor_agglom_ratio 0.1`), processor agglomeration will only be triggered further down the hierarchy, where the coarse grid matrices are smaller and less memory is needed.
+
+Also if Kokkos matrices are used, `-pc_air_processor_agglom_type device` can be specified which uses a device-specific partitioner in PFLARE that is faster and uses less memory than ParMETIS.
 
 ### 5) Drop tolerances
 

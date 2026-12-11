@@ -6,6 +6,40 @@
 #include <petsc.h>
 #include <petsc/private/pcimpl.h>
 
+// Turns the target rank of every row (proc_is, which is destroyed) into the index set that
+// MatCreateSubMatrix takes to migrate the matrix. Shared by the ParMETIS path below and the
+// device partitioner (Repartitionk.kokkos.cxx)
+PETSC_INTERN void RepartitionIndexFromRanks_c(MPI_Comm comm, IS *proc_is_in, IS *index)
+{
+   IS proc_is = *proc_is_in, proc_is_eq_num;
+   PetscInt comm_size_petsc;
+   PetscInt *counts;
+   int size, rank;
+
+   PetscCallMPIAbort(comm, MPI_Comm_size(comm, &size));
+   PetscCallMPIAbort(comm, MPI_Comm_rank(comm, &rank));
+   comm_size_petsc = (PetscInt)size;
+   PetscCallVoid(PetscMalloc1(comm_size_petsc, &counts));
+
+   // Get how many eqs have been partitioned onto each rank
+   PetscCallVoid(ISPartitioningCount(proc_is, comm_size_petsc, counts));
+
+   // This turns the rank into a new global numbering
+   // ie the number for each local variable in this is the new global numbering
+   PetscCallVoid(ISPartitioningToNumbering(proc_is, &proc_is_eq_num));
+   PetscCallVoid(ISDestroy(&proc_is));
+   *proc_is_in = NULL;
+
+   // This comms the new global numbering to the rank it belongs onto
+   // so we can us new_eq_indices (an IS) in a call to matgetsubmatrix
+   // The petsc doc says this is expensive for greater than 10M indices....
+   PetscCallVoid(ISInvertPermutation(proc_is_eq_num, counts[rank], index));
+   PetscCallVoid(ISDestroy(&proc_is_eq_num));
+
+   PetscCallVoid(PetscFree(counts));
+   return;
+}
+
 // MatPartitioningSetNParts doesn't have a fortran interface (and can't pass around
 // a matpartioning object as it doesnt have a %v), so have to do 
 // all the partitioning in C
@@ -19,8 +53,7 @@ PETSC_INTERN void MatPartitioning_c(Mat *adj, PetscInt new_size, PetscInt *proc_
    // This is all taken from PCGAMGCreateLevel_GAMG in gamg.c
    MPI_Comm comm;
    MatPartitioning mpart;
-   IS proc_is, proc_is_eq_num;
-   PetscInt comm_size_petsc;
+   IS proc_is;
    int size, rank, errorcode;
    // If you want to use the improve, then new_size needs to equal the current size
    // ie you can't reduce the number of active ranks
@@ -30,9 +63,6 @@ PETSC_INTERN void MatPartitioning_c(Mat *adj, PetscInt new_size, PetscInt *proc_
    // Get the comm
    PetscCallVoid(PetscObjectGetComm((PetscObject)*adj, &comm));
    PetscCallMPIAbort(comm, MPI_Comm_size(comm, &size));
-   comm_size_petsc = (PetscInt)size;
-   PetscInt* counts;
-   PetscCallVoid(PetscMalloc1(comm_size_petsc, &counts));
    PetscCallMPIAbort(comm, MPI_Comm_rank(comm, &rank));
 
    // Check that new_size <= comm_world/proc_stride
@@ -154,21 +184,9 @@ PETSC_INTERN void MatPartitioning_c(Mat *adj, PetscInt new_size, PetscInt *proc_
       PetscCallVoid(ISCreateGeneral(comm, ncrs_eq_local, newproc_idx, PETSC_COPY_VALUES, &proc_is));
    }
 
-   // Get how many eqs have been partitioned onto each rank
-   PetscCallVoid(ISPartitioningCount(proc_is, comm_size_petsc, counts));
+   // Turn the target ranks into the index set used to migrate the matrix
+   RepartitionIndexFromRanks_c(comm, &proc_is, index);
 
-   // This turns the rank into a new global numbering
-   // ie the number for each local variable in this is the new global numbering
-   PetscCallVoid(ISPartitioningToNumbering(proc_is, &proc_is_eq_num));
-   PetscCallVoid(ISDestroy(&proc_is));
-
-   // This comms the new global numbering to the rank it belongs onto
-   // so we can us new_eq_indices (an IS) in a call to matgetsubmatrix
-   // The petsc doc says this is expensive for greater than 10M indices....
-   PetscCallVoid(ISInvertPermutation(proc_is_eq_num, counts[rank], index));
-   PetscCallVoid(ISDestroy(&proc_is_eq_num));
-
-   PetscCallVoid(PetscFree(counts));
    PetscCallVoid(PetscFree(newproc_idx));
    return;
 }
@@ -223,7 +241,7 @@ PETSC_INTERN void GenerateIS_ProcAgglomeration_c(PetscInt proc_stride, PetscInt 
 // If there are no empty ranks, or the matrix is not MPIAIJ, then it returns the same matrix
 // If not there is a new copy that must be destroyed
 // Basically taken from MatMPIAdjCreateNonemptySubcommMat_MPIAdj
-PETSC_INTERN PetscErrorCode MatMPICreateNonemptySubcomm_c(Mat *A, int *on_subcomm, Mat *B)
+PETSC_INTERN PetscErrorCode MatMPICreateNonemptySubcomm_c(Mat *A, int *on_subcomm, int *root, Mat *B)
 {
   const PetscInt *ranges;
   MPI_Comm        acomm, bcomm, pcomm;
@@ -236,6 +254,7 @@ PETSC_INTERN PetscErrorCode MatMPICreateNonemptySubcomm_c(Mat *A, int *on_subcom
   PetscFunctionBegin;
 
   *on_subcomm = 1;
+  *root = 0;
 
   // Ensure we return petsc_null so we can test if we are on this subcomm
   // outside the function
@@ -243,8 +262,13 @@ PETSC_INTERN PetscErrorCode MatMPICreateNonemptySubcomm_c(Mat *A, int *on_subcom
   PetscCall(PetscObjectGetComm((PetscObject)(*A), &acomm));
   (void)MPI_Comm_size(acomm, &size);
   PetscCall(MatGetOwnershipRanges((*A), &ranges));
+  // Count the ranks with rows, and find the lowest of them (it may not be rank 0
+  // after processor agglomeration), which sends out anything computed on the subcomm
   for (i = 0, nranks = 0; i < size; i++) {
-    if (ranges[i + 1] - ranges[i] > 0) nranks++;
+    if (ranges[i + 1] - ranges[i] > 0) {
+      if (nranks == 0) *root = i;
+      nranks++;
+    }
   }
   // We can only build the subcomm copy from MPIAIJ matrices (this includes mpiaijkokkos)
   // For any other type (e.g., a MATDIAGONAL Aff) just do the reductions on the original comm

@@ -61,6 +61,7 @@ cdef extern:
 	PetscErrorCode PCAIRGetProcessorAgglom(PetscPC pc, PetscBool *processor_agglom)
 	PetscErrorCode PCAIRGetProcessorAgglomRatio(PetscPC pc, PetscReal *ratio)
 	PetscErrorCode PCAIRGetProcessorAgglomFactor(PetscPC pc, PetscInt *factor)
+	PetscErrorCode PCAIRGetProcessorAgglomType(PetscPC pc, int *agglom_type)
 	PetscErrorCode PCAIRGetProcessEqLimit(PetscPC pc, PetscInt *limit)
 	PetscErrorCode PCAIRGetSubcomm(PetscPC pc, PetscBool *subcomm)
 	PetscErrorCode PCAIRGetStrongThreshold(PetscPC pc, PetscReal *thresh)
@@ -132,6 +133,7 @@ cdef extern:
 	PetscErrorCode PCAIRSetProcessorAgglom(PetscPC pc, PetscBool processor_agglom)
 	PetscErrorCode PCAIRSetProcessorAgglomRatio(PetscPC pc, PetscReal ratio)
 	PetscErrorCode PCAIRSetProcessorAgglomFactor(PetscPC pc, PetscInt factor)
+	PetscErrorCode PCAIRSetProcessorAgglomType(PetscPC pc, int agglom_type)
 	PetscErrorCode PCAIRSetProcessEqLimit(PetscPC pc, PetscInt limit)
 	PetscErrorCode PCAIRSetSubcomm(PetscPC pc, PetscBool subcomm)
 	PetscErrorCode PCAIRSetStrongThreshold(PetscPC pc, PetscReal thresh)
@@ -285,6 +287,11 @@ cpdef int pcair_get_processor_agglom_factor(PC pc):
 	cdef PetscInt result = 0
 	CHKERR(PCAIRGetProcessorAgglomFactor(pc.pc, &result))
 	return <int>result
+
+cpdef int pcair_get_processor_agglom_type(PC pc):
+	cdef int result = 0
+	CHKERR(PCAIRGetProcessorAgglomType(pc.pc, &result))
+	return result
 
 cpdef int pcair_get_process_eq_limit(PC pc):
 	cdef PetscInt result = 0
@@ -607,6 +614,9 @@ cpdef pcair_set_processor_agglom_ratio(PC pc, double ratio):
 
 cpdef pcair_set_processor_agglom_factor(PC pc, int factor):
 	CHKERR(PCAIRSetProcessorAgglomFactor(pc.pc, <PetscInt>factor))
+
+cpdef pcair_set_processor_agglom_type(PC pc, int agglom_type):
+	CHKERR(PCAIRSetProcessorAgglomType(pc.pc, agglom_type))
 
 cpdef pcair_set_process_eq_limit(PC pc, int limit):
 	CHKERR(PCAIRSetProcessEqLimit(pc.pc, <PetscInt>limit))

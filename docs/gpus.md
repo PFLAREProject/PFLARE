@@ -23,7 +23,7 @@ Development of the setup on GPUs is ongoing, please get in touch if you would li
 
 1 - Typically we find good performance using as many DOFs per GPU as possible. 
 
-2 - The processor agglomeration happens through the graph partitioners in PETSc and currently there is no GPU partitioner, hence this could be slow. The default parameters used in the processor agglomeration in PCAIR (e.g., `-pc_air_process_eq_limit`) have also not been optimised for GPUs. You may wish to disable the processor agglomeration in parallel on GPUs (`-pc_air_processor_agglom 0`). Using heavy truncation may also help mitigate the impact of turning off processor agglomeration on GPUs, see below.
+2 - By default the processor agglomeration happens through the graph partitioners in PETSc (ParMETIS), which run on the host and need a symmetrised host copy of the coarse matrix, hence this could be slow and use considerable host memory. Setting `-pc_air_processor_agglom_type device` instead uses a partitioner in PFLARE that runs on the device with Kokkos and reads the coarse matrix where it is (the matrix is still moved to its new ranks on the host afterwards). The default parameters used in the processor agglomeration in PCAIR (e.g., `-pc_air_process_eq_limit`) have also not been optimised for GPUs. You may wish to disable the processor agglomeration in parallel on GPUs (`-pc_air_processor_agglom 0`). Using heavy truncation may also help mitigate the impact of turning off processor agglomeration on GPUs, see below.
 
 3 - Multigrid methods on GPUs will often pin the coarse grids to the CPU, as GPUs are not very fast at the small solves that occur on coarse grids. We do not do this in PCAIR; instead we use the same approach we used in [2] to improve parallel scaling on CPUs. 
 

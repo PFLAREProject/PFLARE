@@ -36,7 +36,7 @@ module air_mg_setup
    use gmres_poly_apply, only: &
          petsc_matvec_right_scale_poly_newton_residual_mf, &
          petsc_matvec_poly_newton_residual_mf
-   use repartition, only: calculate_repartition, compute_mat_ratio_local_nonlocal_nnzs
+   use repartition, only: calculate_repartition, compute_mat_ratio_local_nonlocal_nnzs, repartition_on_device
    use petsc_helper, only: get_nnzs_petsc_sparse, MatCreateSubMatrixWrapper, assemble_one_point_shell, &
          is_one_point_shell, mat_fine_block_diagonal_only, mat_create_vec_device, vec_create_sized_device, &
          MatGetTypeEffective, raw_shell_assemble, is_raw_shell, mat_shell_set_device_vecs
@@ -826,8 +826,12 @@ module air_mg_setup
                ! Start the process agglomeration 
                if (trigger_proc_agglom) then
 
-                  ! Repartitioning needs real matrices
-                  call raw_shell_assemble(air_data%coarse_matrix(our_level_coarse))
+                  ! Repartitioning needs real matrices, except that the device partitioner
+                  ! reads the coarse matrix where it is, so that is only assembled afterwards
+                  if (.NOT. repartition_on_device(air_data%coarse_matrix(our_level_coarse), &
+                           air_data%options%processor_agglom_type)) then
+                     call raw_shell_assemble(air_data%coarse_matrix(our_level_coarse))
+                  end if
                   call raw_shell_assemble(air_data%restrictors(our_level))
 
                   call timer_start(TIMER_ID_AIR_PROC_AGGLOM)
@@ -869,8 +873,11 @@ module air_mg_setup
 
                      call calculate_repartition(air_data%coarse_matrix(our_level_coarse), &
                                  proc_stride, no_active_cores, .FALSE., &
+                                 air_data%options%processor_agglom_type, &
                                  air_data%reuse(our_level)%reuse_is(IS_REPARTITION))
                   end if
+                  ! Moving the matrix needs a real matrix
+                  call raw_shell_assemble(air_data%coarse_matrix(our_level_coarse))
 
                   if (air_data%options%print_stats_timings .AND. comm_rank == 0) then
                      print *, "Doing processor agglomeration onto no cores:", no_active_cores
