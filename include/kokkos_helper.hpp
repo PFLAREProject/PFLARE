@@ -109,7 +109,7 @@ PETSC_VISIBILITY_INTERNAL bool one_point_shell_targets_kokkos(Mat P, const Petsc
 PETSC_VISIBILITY_INTERNAL void sorted_unique_kokkos(PetscIntKokkosView vals_d, PetscIntKokkosView &unique_d);
 // The new global number of every local row of a repartitioned matrix on the device, and the new
 // local size and first global row of this rank, from the targets handle of the device
-// partitioner (Repartitionk). Collective the first time it is called for a handle
+// partitioner (Repartition_Migratek). Collective the first time it is called for a handle
 PETSC_VISIBILITY_INTERNAL void repartition_numbering_kokkos(void *targets_handle, PetscIntKokkosView &newnum_d, PetscInt &new_local, PetscInt &new_start);
 // Does every row stay where it is in a targets handle (nothing was merged) (Repartitionk)
 PETSC_VISIBILITY_INTERNAL bool repartition_identity_kokkos(void *targets_handle);

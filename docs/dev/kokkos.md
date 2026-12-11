@@ -1,7 +1,7 @@
 # Kokkos development (agent reference)
 
 Conventions
-- A Fortran file `src/X.F90` has its GPU/threaded sibling `src/Xk.kokkos.cxx` (trailing `k` on the stem; the `.kokkos.cxx` suffix triggers PETSc's Kokkos build rules). Existing pairs include `PMISR_Modulek`, `Grid_Transferk`, `Gmres_Polyk`, `Gmres_Poly_Newtonk`, `Gmres_Poly_Arnoldik`, `SAI_Zk`, `DDC_Modulek`, `MatDiagDomk`, `Device_Datak`, `PETSc_Helperk`, `VecISCopyLocalk`, `Repartitionk`.
+- A Fortran file `src/X.F90` has its GPU/threaded sibling `src/Xk.kokkos.cxx` (trailing `k` on the stem; the `.kokkos.cxx` suffix triggers PETSc's Kokkos build rules). Existing pairs include `PMISR_Modulek`, `Grid_Transferk`, `Gmres_Polyk`, `Gmres_Poly_Newtonk`, `Gmres_Poly_Arnoldik`, `SAI_Zk`, `DDC_Modulek`, `MatDiagDomk`, `Device_Datak`, `PETSc_Helperk`, `VecISCopyLocalk`, `Repartitionk` (with `Repartition_Migratek` for its device migration).
 - Kernels are exported as `PETSC_INTERN void <snake_case>_kokkos(...)` and called from Fortran through ISO-C interfaces in `src/C_PETSc_Interfaces.F90` / `src/C_Fortran_Bindings.F90`. Shared typedefs/helpers live in `include/kokkos_helper.hpp`.
 - Build constraints: C++20; CI compiles with `-Wall -Werror -Wunused-result`.
 - Kokkos has a hard 20MB limit on level-1 team scratch memory. Row-wise systems that can exceed it must fall back to a sparse/global-memory formulation (see `SAI_Zk.kokkos.cxx` and commit e49d5ec for the pattern).

@@ -130,6 +130,7 @@ export OBJS := $(OBJS) $(SRCDIR)/PETSc_Helperk.o \
 							  $(SRCDIR)/PMISR_Modulek.o \
 							  $(SRCDIR)/DDC_Modulek.o \
 							  $(SRCDIR)/Repartitionk.o \
+							  $(SRCDIR)/Repartition_Migratek.o \
 							  $(SRCDIR)/Gmres_Polyk.o \
 							  $(SRCDIR)/Gmres_Poly_Newtonk.o \
 							  $(SRCDIR)/Gmres_Poly_Arnoldik.o \
