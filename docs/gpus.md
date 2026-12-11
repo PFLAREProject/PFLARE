@@ -16,14 +16,13 @@ Note: many of the tests allow the option `-second_solve` which turns on two solv
 
 Development of the setup on GPUs is ongoing, please get in touch if you would like to contribute. The main areas requiring development are:
 
-1) Processor agglomeration - GPU libraries exist which could replace the CPU-based calls to the PETSc graph partitioners
-2) GPU optimisation - There are several Kokkos routines in PFLARE which would benefit from further optimisation
+1) GPU optimisation - There are several Kokkos routines in PFLARE which would benefit from further optimisation
 
 ### Performance notes
 
 1 - Typically we find good performance using as many DOFs per GPU as possible. 
 
-2 - By default the processor agglomeration happens through the graph partitioners in PETSc (ParMETIS), which run on the host and need a symmetrised host copy of the coarse matrix, hence this could be slow and use considerable host memory. Setting `-pc_air_processor_agglom_type device` instead uses a partitioner in PFLARE that runs on the device with Kokkos and reads the coarse matrix where it is. The coarse matrix, the restrictor and the one point prolongator are then also moved to their new ranks on the device wherever PCAIR keeps them as device data (otherwise they are moved on the host, as they are with `-pc_air_reuse_sparsity`, which keeps the repartitioning for reuse). The device move sends the matrices with device memory, so it relies on GPU-aware MPI; without it PETSc stages the moved matrices through host buffers. The default parameters used in the processor agglomeration in PCAIR (e.g., `-pc_air_process_eq_limit`) have also not been optimised for GPUs. You may wish to disable the processor agglomeration in parallel on GPUs (`-pc_air_processor_agglom 0`). Using heavy truncation may also help mitigate the impact of turning off processor agglomeration on GPUs, see below.
+2 - By default the processor agglomeration happens through the graph partitioners in PETSc (ParMETIS), which run on the host and need a symmetrised host copy of the coarse matrix, hence this could be slow and use considerable host memory. Setting `-pc_air_processor_agglom_type device` instead uses a partitioner in PFLARE that runs on the device with Kokkos which is faster and uses less memory. The default parameters used in the processor agglomeration in PCAIR (e.g., `-pc_air_process_eq_limit`) have also not been optimised for GPUs. You may wish to disable the processor agglomeration in parallel on GPUs (`-pc_air_processor_agglom 0`). Using heavy truncation may also help mitigate the impact of turning off processor agglomeration on GPUs, see below.
 
 3 - Multigrid methods on GPUs will often pin the coarse grids to the CPU, as GPUs are not very fast at the small solves that occur on coarse grids. We do not do this in PCAIR; instead we use the same approach we used in [2] to improve parallel scaling on CPUs. 
 

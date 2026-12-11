@@ -2160,6 +2160,12 @@ else
 				-pc_air_inverse_sparsity_order $$sparsity -ksp_norm_type unpreconditioned -ksp_max_it 5; \
 		done; \
 	done
+ifeq ($(PETSC_HAVE_KOKKOS),1)
+	@echo "Test processor agglomeration moves both agglomerated coarse matrices on the device in parallel KOKKOS"
+	$(MPIEXEC) -n 4 ./adv_diff_fd -da_grid_x 100 -da_grid_y 100 -pc_type air -ksp_rtol $(KSP_RTOL) -pc_air_processor_agglom \
+	 -pc_air_processor_agglom_type device -dm_mat_type aijkokkos -dm_vec_type kokkos -info :sys \
+	 > agglom_device.log && test $$(grep -c "^\[0\] .*Device migration of" agglom_device.log) -ge 2
+endif
 endif
 
 # ~~~~~~~~~~~
@@ -2635,9 +2641,6 @@ run_tests_copies:
 	@echo "Test AIRG with processor agglomeration moved on the device makes no host/device copies in a second Richardson solve with device types in parallel"
 	$(MPIEXEC) -n 2 ./adv_1d -n 500 -ksp_type richardson -ksp_rtol $(KSP_RTOL) -pc_air_processor_agglom_type device \
 	 -pc_air_process_eq_limit 100 -check_copies
-	@echo "Test processor agglomeration moves both agglomerated coarse matrices on the device with device types in parallel"
-	$(MPIEXEC) -n 4 ./adv_diff_fd -da_grid_x 100 -da_grid_y 100 -pc_type air -ksp_rtol $(KSP_RTOL) -pc_air_processor_agglom \
-	 -pc_air_processor_agglom_type device -pc_air_print_stats_timings | grep -c "Moving the agglomerated coarse matrix on the device" | grep -qx 2
 
 # ~~~~~~~~~~~
 # ~~~~~~~~~~~

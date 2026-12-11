@@ -923,7 +923,6 @@ module air_mg_setup
 
                   if (air_data%options%print_stats_timings .AND. comm_rank == 0) then
                      print *, "Doing processor agglomeration onto no cores:", no_active_cores
-                     if (coarse_on_device) print *, "Moving the agglomerated coarse matrix on the device"
                   end if
 
                   ! With the Kokkos debug the coarse matrix and the restrictor are real matrices

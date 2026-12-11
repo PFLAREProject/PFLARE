@@ -888,6 +888,8 @@ PETSC_INTERN void one_point_shell_repartition_kokkos(Mat *P, void **targets_hand
    OnePointShellCtx *c;
    MPI_Comm MPI_COMM_MATRIX;
    PetscInt global_rows, global_cols;
+   // Nothing moved, so P is unchanged
+   if (repartition_identity_kokkos(*targets_handle)) return;
    // Collective, so an error on one rank aborts rather than leaving the others waiting
    PetscCallAbort(PETSC_COMM_SELF, PetscObjectGetComm((PetscObject)*P, &MPI_COMM_MATRIX));
    PetscCallAbort(MPI_COMM_MATRIX, MatShellGetContext(*P, &c));

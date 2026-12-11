@@ -4,14 +4,16 @@
 #include <KokkosSparse_SortCrs.hpp>
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <map>
-#include <set>
 #include <vector>
 
 // Defined in C_PETSc_Routines.c
 PETSC_INTERN void RepartitionIndexFromRanks_c(MPI_Comm comm, IS *proc_is, IS *index);
+// At the end of this file
+PETSC_INTERN void raw_shell_copy_kokkos(Mat *A, Mat *B);
 
 //------------------------------------------------------------------------------------------------------------------------
 // Device partitioner for PCAIR processor agglomeration (-pc_air_processor_agglom_type device)
@@ -24,9 +26,12 @@ PETSC_INTERN void RepartitionIndexFromRanks_c(MPI_Comm comm, IS *proc_is, IS *in
 // nonzeros whose row and column are in different groups (the "cut").
 //
 // Step 1 (host, small): each rank counts the nonzeros it has into every other rank, giving a
-//   rank graph that is gathered on one rank. That rank splits the ranks into groups (every
-//   split for <= 10 ranks, otherwise METIS plus single-rank moves and swaps). Every row
-//   starts in its rank's group.
+//   rank graph that is gathered on one rank. That rank splits the ranks into groups: every
+//   split for <= 10 ranks; otherwise a few candidates (runs of consecutive ranks, plus METIS
+//   on the rank graph if PETSc has ParMETIS) improved by moving and swapping single ranks
+//   (rp_refine_grouping, about linear in the number of ranks). Both keep the lowest cut among
+//   groupings with every group within 20% of the average (rp_grouping_better). Merging onto
+//   one rank skips all of this. Every row starts in its rank's group.
 // Step 2 (device, up to 20 sweeps): rows near group boundaries move, in the style of Jet.
 //   Each sweep counts the connections of each row to every group (its own entries and the
 //   entries pointing at it), proposes moves that gain, rechecks each proposal assuming
@@ -38,7 +43,10 @@ PETSC_INTERN void RepartitionIndexFromRanks_c(MPI_Comm comm, IS *proc_is, IS *in
 // Memory: the matrix is only read in place (no copy, transpose or migration). Counts for
 // entries that point at a row from other ranks are pushed to ghost rows and sent back along
 // the matrix's halo PetscSF (through its multi-SF). Extra device memory scales with rows,
-// ghosts and halo pairs, not nonzeros.
+// ghosts and halo pairs, not nonzeros. The largest part is a record of (group, count) slots
+// for every row, ghost and halo pair: 4 slots (9 ints) to start with. A row that touches more
+// other groups than that does not move that sweep; only if more than 1% of the rows do (a
+// small level split into many groups) are the slots doubled on every rank, up to 16 (33 ints).
 //
 // Ranks without rows run exactly the same code as the ranks with rows, with empty arrays:
 // the same PetscSF calls on the halo SF and its multi-SF, and the same reductions on the
@@ -62,6 +70,8 @@ constexpr PetscInt64 RP_CUT_ONE = PetscInt64(1) << 32;
 constexpr int RP_OWN_OVF = std::numeric_limits<int>::min(), RP_OWN_MASK = std::numeric_limits<int>::max();
 // The most (group, count) slots a row has
 constexpr int RP_MAX_SLOTS = 16;
+// The slots only grow if more than one row in this many touches more groups than they hold
+constexpr PetscInt64 rp_ovf_fraction = 100;
 // Sort keys are group (20 bits), priority (12 bits), local row (32 bits)
 constexpr int RP_PRIO_MAX = 4095;
 constexpr uint64_t RP_NOKEY = ~uint64_t(0);
@@ -73,8 +83,8 @@ constexpr uint64_t RP_NOKEY = ~uint64_t(0);
 //  RB_CAND     in an overweight group, with a lighter neighbouring group to go to
 //  RB_MARGINAL rebalance candidate in the shared-out loss bucket
 //  RB_TAKEN    will move in the rebalance
-//  SKIP        touches more other groups than the RP_MAX_SLOTS slots hold, so its counts are
-//              incomplete: it does not move this sweep
+//  SKIP        touches more other groups than its slots hold, so its counts are
+//              incomplete: it does not move this sweep, in the moves or the rebalance
 // Every row is back to FREE, LOCKED or SKIP at the end of a sweep.
 constexpr char RP_FREE = 0, RP_LOCKED = 1, RP_MOVER = 2, RP_LP_MARGINAL = 3, RP_RB_CAND = 4, RP_RB_MARGINAL = 5, RP_RB_TAKEN = 6;
 constexpr char RP_SKIP = 7;
@@ -103,6 +113,227 @@ void rp_rows_team_vector(const PetscInt nrows, const double avg_row_nnz, const R
    team_size = std::min(team_size, probe.team_size_max(body, Kokkos::ParallelForTag()));
    const int league_size = static_cast<int>((nrows + team_size - 1) / team_size);
    Kokkos::parallel_for(Kokkos::TeamPolicy<>(exec, league_size, team_size, vector_length), body);
+}
+
+// As rp_rows_team_vector, and returns the sum of what row_body(t, i, sum) adds to sum (add it
+// in a Kokkos::single(Kokkos::PerThread(t), ...)), with one reduction rather than an atomic per row
+template <class RowBody>
+PetscInt64 rp_rows_team_vector_sum(const PetscInt nrows, const double avg_row_nnz, const RowBody &row_body)
+{
+   PetscInt64 result = 0;
+   if (nrows == 0) return result;
+   auto exec = PetscGetKokkosExecutionSpace();
+   int vector_length = 1;
+   while (2 * vector_length <= avg_row_nnz && vector_length < 32) vector_length *= 2;
+   vector_length = std::min(vector_length, Kokkos::TeamPolicy<>::vector_length_max());
+   auto body = KOKKOS_LAMBDA(const KokkosTeamMemberType &t, PetscInt64 &team_sum) {
+      const PetscInt row_start = static_cast<PetscInt>(t.league_rank()) * t.team_size();
+      const PetscInt row_end = row_start + t.team_size() < nrows ? row_start + t.team_size() : nrows;
+      PetscInt64 rows_sum = 0;
+      Kokkos::parallel_reduce(Kokkos::TeamThreadRange(t, row_start, row_end), [&](const PetscInt i, PetscInt64 &sum) { row_body(t, i, sum); }, rows_sum);
+      Kokkos::single(Kokkos::PerTeam(t), [&]() { team_sum += rows_sum; });
+   };
+   Kokkos::TeamPolicy<> probe(exec, 1, 1, vector_length);
+   int team_size = std::max(1, 256 / vector_length);
+   team_size = std::min(team_size, probe.team_size_max(body, Kokkos::ParallelReduceTag()));
+   const int league_size = static_cast<int>((nrows + team_size - 1) / team_size);
+   Kokkos::parallel_reduce(Kokkos::TeamPolicy<>(exec, league_size, team_size, vector_length), body, result);
+   return result;
+}
+
+// What rp_rows_scratch_sum hands its body: add(i, x) adds x to entry i of the output, summed in
+// the team's scratch memory first, either densely or (for a long output) in a small hash table
+// of the entries the team's rows touch, falling back to a global atomic if that is full
+struct RpAdder {
+   PetscInt64 *dense = nullptr;
+   int *keys = nullptr;
+   PetscInt64 *vals = nullptr;
+   int hash_size = 0;
+   PetscInt64 *global = nullptr;
+   KOKKOS_INLINE_FUNCTION void operator()(const int i, const PetscInt64 x) const
+   {
+      if (dense)
+      {
+         Kokkos::atomic_add(&dense[i], x);
+         return;
+      }
+      const unsigned h = (static_cast<unsigned>(i) * 2654435761u) % static_cast<unsigned>(hash_size);
+      for (int probe = 0; probe < 32; probe++)
+      {
+         const int slot = static_cast<int>((h + probe) % static_cast<unsigned>(hash_size));
+         int key = Kokkos::atomic_load(&keys[slot]);
+         if (key == -1) key = Kokkos::atomic_compare_exchange(&keys[slot], -1, i);
+         if (key == -1 || key == i)
+         {
+            Kokkos::atomic_add(&vals[slot], x);
+            return;
+         }
+      }
+      Kokkos::atomic_add(&global[i], x);
+   }
+};
+
+// Runs body(v, add) for every row v in [0, n), where body adds into entries of out with add (see
+// RpAdder). Many rows adding to the same few entries with global atomics serialise, so each
+// team sums its rows in scratch memory and then adds each entry it touched to out once. A
+// rank's rows only touch a few entries even when out is long (one per group), so a long out
+// is summed in a small hash table rather than densely
+template <class Body>
+void rp_rows_scratch_sum(const PetscInt n, const Int64KokkosView &out, const Body &body, const bool debug)
+{
+   const size_t m = out.extent(0);
+   if (n == 0 || m == 0) return;
+   auto exec = PetscGetKokkosExecutionSpace();
+   using ScratchI64 = Kokkos::View<PetscInt64 *, ScratchSpace, Kokkos::MemoryUnmanaged>;
+   using ScratchInt = Kokkos::View<int *, ScratchSpace, Kokkos::MemoryUnmanaged>;
+   // With the Kokkos debug a tiny hash table, so the tests reach the hashing and its fallback
+   const int hash_size = debug ? 4 : 1024;
+   const bool dense = !debug && m <= static_cast<size_t>(hash_size);
+   const size_t bytes = dense ? ScratchI64::shmem_size(m) : ScratchI64::shmem_size(hash_size) + ScratchInt::shmem_size(hash_size);
+   const PetscInt rows_per_team = 2048;
+   const int league_size = static_cast<int>((n + rows_per_team - 1) / rows_per_team);
+   PetscInt64 *global = out.data();
+   Kokkos::parallel_for(Kokkos::TeamPolicy<>(exec, league_size, Kokkos::AUTO).set_scratch_size(0, Kokkos::PerTeam(bytes)), \
+            KOKKOS_LAMBDA(const KokkosTeamMemberType &t) {
+      RpAdder add;
+      add.global = global;
+      ScratchI64 vals(t.team_scratch(0), dense ? m : static_cast<size_t>(hash_size));
+      ScratchInt keys;
+      const int n_entries = dense ? static_cast<int>(m) : hash_size;
+      if (dense) add.dense = vals.data();
+      else
+      {
+         keys = ScratchInt(t.team_scratch(0), hash_size);
+         add.keys = keys.data();
+         add.vals = vals.data();
+         add.hash_size = hash_size;
+      }
+      Kokkos::parallel_for(Kokkos::TeamThreadRange(t, n_entries), [&](const int i) {
+         vals(i) = 0;
+         if (!dense) keys(i) = -1;
+      });
+      t.team_barrier();
+      const PetscInt start = static_cast<PetscInt>(t.league_rank()) * rows_per_team;
+      const PetscInt end = start + rows_per_team < n ? start + rows_per_team : n;
+      Kokkos::parallel_for(Kokkos::TeamThreadRange(t, start, end), [&](const PetscInt v) { body(v, add); });
+      t.team_barrier();
+      Kokkos::parallel_for(Kokkos::TeamThreadRange(t, n_entries), [&](const int i) {
+         if (vals(i) == 0) return;
+         Kokkos::atomic_add(&global[dense ? i : keys(i)], vals(i));
+      });
+   });
+}
+
+// Sends records (a group then k numbers) to the owners of their groups and returns r numbers
+// per record. For each group, the owner calls
+//    reply(g, n, ranks, data, out)
+// with the n records for g in increasing rank of the sender (ranks[i], data[i] its k numbers)
+// and fills out[i] (r numbers) for each. Only the ranks that send or own a record exchange
+// messages, so the volume is the records, not the number of groups. Collective
+template <class Reply>
+void rp_owner_exchange(MPI_Comm comm, const std::vector<PetscMPIInt> &owner, const int k, const int r, \
+         const std::vector<PetscInt64> &records, std::vector<PetscInt64> &replies, const Reply &reply)
+{
+   const int rk = 1 + k;
+   const size_t n_rec = records.size() / rk;
+   // Our records in order of their owners
+   std::vector<size_t> order(n_rec);
+   for (size_t i = 0; i < n_rec; i++) order[i] = i;
+   std::stable_sort(order.begin(), order.end(), [&](const size_t a, const size_t b) {
+      return owner[records[a * rk]] < owner[records[b * rk]];
+   });
+   std::vector<PetscMPIInt> to_rank;
+   std::vector<PetscMPIInt> to_count;
+   std::vector<PetscInt64> send(records.size());
+   for (size_t i = 0; i < n_rec; i++)
+   {
+      const PetscMPIInt o = owner[records[order[i] * rk]];
+      if (to_rank.empty() || to_rank.back() != o)
+      {
+         to_rank.push_back(o);
+         to_count.push_back(0);
+      }
+      to_count.back()++;
+      std::copy(records.begin() + order[i] * rk, records.begin() + (order[i] + 1) * rk, send.begin() + i * rk);
+   }
+   PetscMPIInt n_from = 0, *from_rank = NULL, *from_count = NULL;
+   PetscCallAbort(comm, PetscCommBuildTwoSided(comm, 1, MPI_INT, static_cast<PetscMPIInt>(to_rank.size()), to_rank.data(), to_count.data(), \
+            &n_from, &from_rank, &from_count));
+   PetscMPIInt tag_send, tag_reply;
+   PetscCallAbort(comm, PetscCommGetNewTag(comm, &tag_send));
+   PetscCallAbort(comm, PetscCommGetNewTag(comm, &tag_reply));
+
+   // The records for the groups we own
+   std::vector<size_t> from_start(n_from + 1, 0);
+   for (PetscMPIInt f = 0; f < n_from; f++) from_start[f + 1] = from_start[f] + from_count[f];
+   std::vector<PetscInt64> got(from_start[n_from] * rk);
+   std::vector<MPI_Request> req;
+   for (PetscMPIInt f = 0; f < n_from; f++)
+   {
+      req.emplace_back();
+      PetscCallMPIAbort(comm, MPI_Irecv(got.data() + from_start[f] * rk, from_count[f] * rk, MPIU_INT64, from_rank[f], tag_send, comm, &req.back()));
+   }
+   size_t pos = 0;
+   for (size_t t = 0; t < to_rank.size(); t++)
+   {
+      req.emplace_back();
+      PetscCallMPIAbort(comm, MPI_Isend(send.data() + pos * rk, to_count[t] * rk, MPIU_INT64, to_rank[t], tag_send, comm, &req.back()));
+      pos += to_count[t];
+   }
+   PetscCallMPIAbort(comm, MPI_Waitall(static_cast<int>(req.size()), req.data(), MPI_STATUSES_IGNORE));
+   req.clear();
+
+   // Each group with the records for it in increasing rank of the sender
+   struct Entry {
+      PetscInt64 g;
+      PetscMPIInt rank;
+      size_t at;
+   };
+   std::vector<Entry> entries;
+   for (PetscMPIInt f = 0; f < n_from; f++)
+   {
+      for (size_t i = from_start[f]; i < from_start[f + 1]; i++) entries.push_back({got[i * rk], from_rank[f], i});
+   }
+   std::sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) { return a.g != b.g ? a.g < b.g : a.rank < b.rank; });
+   std::vector<PetscInt64> answer(from_start[n_from] * r);
+   std::vector<PetscMPIInt> ranks;
+   std::vector<const PetscInt64 *> data;
+   std::vector<PetscInt64 *> out;
+   for (size_t i = 0; i < entries.size();)
+   {
+      size_t j = i;
+      ranks.clear();
+      data.clear();
+      out.clear();
+      for (; j < entries.size() && entries[j].g == entries[i].g; j++)
+      {
+         ranks.push_back(entries[j].rank);
+         data.push_back(got.data() + entries[j].at * rk + 1);
+         out.push_back(answer.data() + entries[j].at * r);
+      }
+      reply(static_cast<int>(entries[i].g), static_cast<int>(j - i), ranks.data(), data.data(), out.data());
+      i = j;
+   }
+
+   // The answers back to the senders, in the order they sent their records
+   std::vector<PetscInt64> back(n_rec * r);
+   pos = 0;
+   for (size_t t = 0; t < to_rank.size(); t++)
+   {
+      req.emplace_back();
+      PetscCallMPIAbort(comm, MPI_Irecv(back.data() + pos * r, to_count[t] * r, MPIU_INT64, to_rank[t], tag_reply, comm, &req.back()));
+      pos += to_count[t];
+   }
+   for (PetscMPIInt f = 0; f < n_from; f++)
+   {
+      req.emplace_back();
+      PetscCallMPIAbort(comm, MPI_Isend(answer.data() + from_start[f] * r, from_count[f] * r, MPIU_INT64, from_rank[f], tag_reply, comm, &req.back()));
+   }
+   PetscCallMPIAbort(comm, MPI_Waitall(static_cast<int>(req.size()), req.data(), MPI_STATUSES_IGNORE));
+   PetscCallAbort(comm, PetscFree(from_rank));
+   PetscCallAbort(comm, PetscFree(from_count));
+   replies.assign(n_rec * r, 0);
+   for (size_t i = 0; i < n_rec; i++) std::copy(back.begin() + i * r, back.begin() + (i + 1) * r, replies.begin() + order[i] * r);
 }
 
 // The connections of every row (local and ghost) are kept in tab as records of rec = 1 + 2 * chunk
@@ -156,7 +387,8 @@ KOKKOS_INLINE_FUNCTION int rp_afterburner(const int lab_r, const int dest_r, con
    return (lab_after == dest_r ? 1 : 0) - (lab_after == lab_r ? 1 : 0);
 }
 
-// The bucket of a loss: exact up to 3, then two buckets per power of two
+// The bucket of a loss (or, in the move step, a gain): exact up to 3, then two buckets per
+// power of two
 KOKKOS_INLINE_FUNCTION int rp_loss_bucket(const int loss)
 {
    if (loss <= 0) return 0;
@@ -179,7 +411,6 @@ KOKKOS_INLINE_FUNCTION uint64_t rp_key(const int group, const int prio, const Pe
 struct RpOrderScratch {
    KeyKokkosView keys;
    Int64KokkosView cum, gbase;
-   PetscInt64 bytes = 0;
 };
 
 // Shares out each group's allowance (allow_d, in nonzeros) among the rows this rank offers it.
@@ -187,8 +418,10 @@ struct RpOrderScratch {
 // each group's rows are in priority order. A running sum of their nonzeros then rejects
 // (st_d = reject_state) every row past the allowance. before_rule: a row is kept if the rows
 // before it are still under the allowance (lets the last row overshoot). Used for the full
-// groups in the move step and both halves of the rebalance. max_selected is an upper bound on
-// the number of rows with a key. Purely local: no communication
+// groups in the move step and both halves of the rebalance. allow_d is indexed by the group in
+// the key: the target group, except in the first half of the rebalance, where it is the group
+// the rows leave. max_selected is an upper bound on the number of rows with a key. Purely
+// local: no communication
 template <class KeyOf>
 void rp_ordered_accept(const PetscInt n, const PetscInt max_selected, const KeyOf &key_of, const bool before_rule, \
                const Int64KokkosView &allow_d, const CharKokkosView &st_d, const char reject_state, \
@@ -198,7 +431,6 @@ void rp_ordered_accept(const PetscInt n, const PetscInt max_selected, const KeyO
    if (n == 0 || max_selected == 0) return;
    if (static_cast<PetscInt>(scratch.keys.extent(0)) < max_selected)
    {
-      scratch.bytes += (max_selected - static_cast<PetscInt64>(scratch.keys.extent(0))) * 16;
       scratch.keys = KeyKokkosView(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_keys"), max_selected);
       scratch.cum = Int64KokkosView(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_cum"), max_selected);
    }
@@ -242,39 +474,38 @@ void rp_ordered_accept(const PetscInt n, const PetscInt max_selected, const KeyO
    });
 }
 
-// Sums the first of each pair and takes the max of the second
-void MPIAPI rp_sum_max_op(void *in, void *inout, int *len, MPI_Datatype *)
+// The most weight a group of ranks can have and count as balanced: tol times the average
+PetscInt64 rp_group_limit(const std::vector<PetscInt64> &vw, const int n_groups, const double tol)
 {
-   const PetscInt64 *a = static_cast<const PetscInt64 *>(in);
-   PetscInt64 *b = static_cast<PetscInt64 *>(inout);
-   for (int i = 0; i < *len; i++)
-   {
-      b[2 * i] += a[2 * i];
-      if (a[2 * i + 1] > b[2 * i + 1]) b[2 * i + 1] = a[2 * i + 1];
-   }
+   PetscInt64 total = 0;
+   for (const PetscInt64 w : vw) total += w;
+   return static_cast<PetscInt64>(std::floor(tol * static_cast<double>(total) / n_groups));
 }
 
-// The largest group weight over the average, and the number of edges between groups, of a
-// grouping of the rank graph
-void rp_score_grouping(const std::vector<int> &gp, const int n_groups, const std::vector<PetscInt64> &vw, \
+// The weight a group has over the limit (0 if none)
+inline PetscInt64 rp_over(const PetscInt64 w, const PetscInt64 limit) { return w > limit ? w - limit : 0; }
+
+// Scores a grouping of the rank graph: the total weight of the groups over the limit, the
+// weight of the edges between groups (the cut) and whether a group has no ranks
+void rp_score_grouping(const std::vector<int> &gp, const int n_groups, const PetscInt64 limit, const std::vector<PetscInt64> &vw, \
                const std::vector<PetscInt> &xadj, const std::vector<PetscInt> &adjncy, const std::vector<PetscInt64> &ew, \
-               std::vector<PetscInt64> &wg, double &imb, PetscInt64 &cut, bool &has_empty)
+               PetscInt64 &over, PetscInt64 &cut, bool &has_empty)
 {
    const int n_ranks = static_cast<int>(vw.size());
-   wg.assign(n_groups, 0);
-   PetscInt64 total = 0, wmax = 0;
+   std::vector<PetscInt64> wg(n_groups, 0);
+   std::vector<int> size(n_groups, 0);
    for (int p = 0; p < n_ranks; p++)
    {
       wg[gp[p]] += vw[p];
-      total += vw[p];
+      size[gp[p]]++;
    }
    has_empty = false;
+   over = 0;
    for (int g = 0; g < n_groups; g++)
    {
-      wmax = std::max(wmax, wg[g]);
-      if (wg[g] == 0) has_empty = true;
+      over += rp_over(wg[g], limit);
+      if (size[g] == 0) has_empty = true;
    }
-   imb = total > 0 ? static_cast<double>(wmax) * n_groups / static_cast<double>(total) : 1.0;
    cut = 0;
    for (int p = 0; p < n_ranks; p++)
    {
@@ -285,31 +516,47 @@ void rp_score_grouping(const std::vector<int> &gp, const int n_groups, const std
    }
 }
 
-// Is a grouping with this imbalance and cut better than another: once both are within the
-// tolerance on the imbalance the lower cut wins, until then the lower imbalance does
-bool rp_grouping_better(const double imb, const PetscInt64 cut, const double imb_other, const PetscInt64 cut_other, const double tol)
+// Is a grouping with this weight over the limit and cut better than another: a grouping with
+// every group within the limit beats one without; between two within it the lower cut wins,
+// otherwise the less weight over the limit (then the lower cut). Summing the weight over the
+// limit, rather than taking the heaviest group, means every change that relieves an
+// overweight group counts, even when other groups are just as heavy
+bool rp_grouping_better(const PetscInt64 over, const PetscInt64 cut, const PetscInt64 over_other, const PetscInt64 cut_other)
 {
-   const bool ok = imb <= tol, ok_other = imb_other <= tol;
-   if (ok != ok_other) return ok;
-   if (ok) return cut < cut_other;
-   return imb < imb_other - 1e-12;
+   if ((over == 0) != (over_other == 0)) return over == 0;
+   if (over != over_other) return over < over_other;
+   return cut < cut_other;
 }
 
 // Improves a grouping of the rank graph by moving one rank at a time to a neighbouring group,
-// or swapping it with a rank of a neighbouring group, for as long as that helps (see
-// rp_grouping_better). No group is ever emptied
-void rp_refine_grouping(std::vector<int> &gp, const int n_groups, const double tol, const std::vector<PetscInt64> &vw, \
+// or swapping it with a rank of a neighbouring group, while that helps (see
+// rp_grouping_better). No group is ever emptied. It runs on one rank while the others wait, so
+// its work is bounded by a fixed multiple of the size of the rank graph, however dense:
+//  - each rank keeps its connection to every group it touches (a short list, updated when a
+//    neighbour changes group)
+//  - a look at a rank only tries the few groups it is most connected to, and swaps with its
+//    few most connected neighbours in each (or the members of a small group)
+//  - after the first pass over all the ranks only those next to a change are looked at again
+//  - it stops once the lists scanned add up to work_per_edge times the edges of the graph
+void rp_refine_grouping(std::vector<int> &gp, const int n_groups, const PetscInt64 limit, const std::vector<PetscInt64> &vw, \
                const std::vector<PetscInt> &xadj, const std::vector<PetscInt> &adjncy, const std::vector<PetscInt64> &ew)
 {
    const int n_ranks = static_cast<int>(vw.size());
-   // Swaps are tried with every rank of a neighbouring group, unless the group is bigger than this
-   const size_t max_swap_group = 64;
+   // The groups tried per look, the swap partners tried per group, and a small group (all of
+   // whose members are tried as swap partners)
+   const size_t groups_per_look = 8, swaps_per_group = 8, small_group = 8;
+   // The work allowed, in list entries scanned per edge (and per rank) of the rank graph
+   const PetscInt64 work_per_edge = 100;
+
    std::vector<PetscInt64> wg(n_groups, 0);
+   // The ranks of each group, and where each rank is in its group's list
    std::vector<std::vector<int>> members(n_groups);
+   std::vector<size_t> member_pos(n_ranks);
    PetscInt64 total = 0, cut = 0;
    for (int p = 0; p < n_ranks; p++)
    {
       wg[gp[p]] += vw[p];
+      member_pos[p] = members[gp[p]].size();
       members[gp[p]].push_back(p);
       total += vw[p];
       for (PetscInt k = xadj[p]; k < xadj[p + 1]; k++)
@@ -318,117 +565,168 @@ void rp_refine_grouping(std::vector<int> &gp, const int n_groups, const double t
       }
    }
    if (total == 0) return;
-   // The weight of the edges from rank p to the ranks of group g, and to rank r
-   auto conn = [&](const int p, const int g) {
-      PetscInt64 sum = 0;
-      for (PetscInt k = xadj[p]; k < xadj[p + 1]; k++)
-      {
-         if (gp[adjncy[k]] == g) sum += ew[k];
-      }
-      return sum;
-   };
-   auto edge = [&](const int p, const int r) {
-      for (PetscInt k = xadj[p]; k < xadj[p + 1]; k++)
-      {
-         if (adjncy[k] == r) return ew[k];
-      }
-      return PetscInt64(0);
-   };
-   // The heaviest group other than a and b, from the sorted weights of the groups
-   std::multiset<PetscInt64> wg_sorted(wg.begin(), wg.end());
-   auto max_other = [&](const int a, const int b) {
-      bool skip_a = true, skip_b = true;
-      for (auto it = wg_sorted.rbegin(); it != wg_sorted.rend(); ++it)
-      {
-         if (skip_a && *it == wg[a])
-         {
-            skip_a = false;
-            continue;
-         }
-         if (skip_b && *it == wg[b])
-         {
-            skip_b = false;
-            continue;
-         }
-         return *it;
-      }
-      return PetscInt64(0);
-   };
-   auto imbalance = [&](const PetscInt64 wmax) { return static_cast<double>(wmax) * n_groups / static_cast<double>(total); };
-   double imb = imbalance(*std::max_element(wg.begin(), wg.end()));
+   PetscInt64 over = 0;
+   for (int g = 0; g < n_groups; g++) over += rp_over(wg[g], limit);
 
-   for (int pass = 0; pass < 100; pass++)
-   {
-      bool improved = false;
-      for (int p = 0; p < n_ranks; p++)
+   PetscInt64 work = 0;
+   const PetscInt64 max_work = work_per_edge * (static_cast<PetscInt64>(adjncy.size()) + n_ranks);
+
+   // The weight of the edges from each rank to each group it touches
+   std::vector<std::vector<std::pair<int, PetscInt64>>> to_group(n_ranks);
+   auto to_group_add = [&](const int p, const int g, const PetscInt64 w) {
+      auto &list = to_group[p];
+      work += static_cast<PetscInt64>(list.size()) + 1;
+      for (size_t i = 0; i < list.size(); i++)
       {
-         const int a = gp[p];
-         // The best change for this rank: r is the rank it swaps with, or -1 for a move
-         int best_b = -1, best_r = -1;
-         double best_imb = imb;
-         PetscInt64 best_cut = cut;
-         PetscInt64 conn_pa = -1;
-         for (PetscInt k = xadj[p]; k < xadj[p + 1]; k++)
+         if (list[i].first != g) continue;
+         list[i].second += w;
+         if (list[i].second == 0)
          {
-            const int b = gp[adjncy[k]];
-            if (b == a) continue;
-            // Each neighbouring group once
-            bool seen = false;
-            for (PetscInt k2 = xadj[p]; k2 < k; k2++) seen = seen || gp[adjncy[k2]] == b;
-            if (seen) continue;
-            if (conn_pa < 0) conn_pa = conn(p, a);
-            const PetscInt64 conn_pb = conn(p, b), others = max_other(a, b);
-            // Move p to b
-            if (members[a].size() > 1)
+            list[i] = list.back();
+            list.pop_back();
+         }
+         return;
+      }
+      list.emplace_back(g, w);
+   };
+   // The connections of r to groups a and b, in one scan
+   auto conn2 = [&](const int r, const int a, const int b, PetscInt64 &ca, PetscInt64 &cb) {
+      ca = 0;
+      cb = 0;
+      work += static_cast<PetscInt64>(to_group[r].size()) + 1;
+      for (const auto &e : to_group[r])
+      {
+         if (e.first == a) ca = e.second;
+         else if (e.first == b) cb = e.second;
+      }
+   };
+   for (int p = 0; p < n_ranks; p++)
+   {
+      for (PetscInt k = xadj[p]; k < xadj[p + 1]; k++) to_group_add(p, gp[adjncy[k]], ew[k]);
+   }
+   // The weight of the edge from the rank being looked at to each rank (0 if none), set for
+   // its neighbours during the look
+   std::vector<PetscInt64> edge_to(n_ranks, 0);
+   auto over_after = [&](const int a, const int b, const PetscInt64 wa, const PetscInt64 wb) {
+      return over - rp_over(wg[a], limit) - rp_over(wg[b], limit) + rp_over(wa, limit) + rp_over(wb, limit);
+   };
+
+   // The ranks still to look at, first all of them in order
+   std::deque<int> queue;
+   std::vector<char> queued(n_ranks, 1);
+   for (int p = 0; p < n_ranks; p++) queue.push_back(p);
+   auto requeue = [&](const int p) {
+      if (queued[p]) return;
+      queued[p] = 1;
+      queue.push_back(p);
+   };
+   // Moves rank from one group to another
+   auto change = [&](const int rank, const int from, const int to) {
+      gp[rank] = to;
+      wg[from] -= vw[rank];
+      wg[to] += vw[rank];
+      auto &list = members[from];
+      const int last = list.back();
+      list[member_pos[rank]] = last;
+      member_pos[last] = member_pos[rank];
+      list.pop_back();
+      member_pos[rank] = members[to].size();
+      members[to].push_back(rank);
+      for (PetscInt k = xadj[rank]; k < xadj[rank + 1]; k++)
+      {
+         to_group_add(adjncy[k], from, -ew[k]);
+         to_group_add(adjncy[k], to, ew[k]);
+         requeue(adjncy[k]);
+      }
+      requeue(rank);
+   };
+
+   std::vector<std::pair<PetscInt64, int>> groups_tried, partners;
+   while (!queue.empty() && work < max_work)
+   {
+      const int p = queue.front();
+      queue.pop_front();
+      queued[p] = 0;
+      const int a = gp[p];
+      const PetscInt64 deg = xadj[p + 1] - xadj[p];
+      work += 2 * deg + static_cast<PetscInt64>(to_group[p].size()) + 1;
+      for (PetscInt k = xadj[p]; k < xadj[p + 1]; k++) edge_to[adjncy[k]] = ew[k];
+
+      // The groups p is most connected to, other than its own
+      PetscInt64 conn_pa = 0;
+      groups_tried.clear();
+      for (const auto &e : to_group[p])
+      {
+         if (e.first == a) conn_pa = e.second;
+         else groups_tried.emplace_back(e.second, e.first);
+      }
+      if (groups_tried.size() > groups_per_look)
+      {
+         std::nth_element(groups_tried.begin(), groups_tried.begin() + groups_per_look, groups_tried.end(), std::greater<>());
+         groups_tried.resize(groups_per_look);
+      }
+
+      // The best change for this rank: r is the rank it swaps with, or -1 for a move
+      int best_b = -1, best_r = -1;
+      PetscInt64 best_over = over, best_cut = cut;
+      for (const auto &gb : groups_tried)
+      {
+         const int b = gb.second;
+         const PetscInt64 conn_pb = gb.first;
+         // Move p to b
+         if (members[a].size() > 1)
+         {
+            const PetscInt64 new_cut = cut + conn_pa - conn_pb;
+            const PetscInt64 new_over = over_after(a, b, wg[a] - vw[p], wg[b] + vw[p]);
+            if (rp_grouping_better(new_over, new_cut, best_over, best_cut))
             {
-               const PetscInt64 new_cut = cut + conn_pa - conn_pb;
-               const double new_imb = imbalance(std::max(others, std::max(wg[a] - vw[p], wg[b] + vw[p])));
-               if (rp_grouping_better(new_imb, new_cut, best_imb, best_cut, tol))
-               {
-                  best_imb = new_imb;
-                  best_cut = new_cut;
-                  best_b = b;
-                  best_r = -1;
-               }
-            }
-            // Swap p with a rank of b (only with p's neighbours if b is very big)
-            const bool all_members = members[b].size() <= max_swap_group;
-            const size_t n_try = all_members ? members[b].size() : static_cast<size_t>(xadj[p + 1] - xadj[p]);
-            for (size_t i = 0; i < n_try; i++)
-            {
-               const int r = all_members ? members[b][i] : static_cast<int>(adjncy[xadj[p] + i]);
-               if (gp[r] != b) continue;
-               const PetscInt64 new_cut = cut + conn_pa - conn_pb + conn(r, b) - conn(r, a) + 2 * edge(p, r);
-               const double new_imb = imbalance(std::max(others, std::max(wg[a] - vw[p] + vw[r], wg[b] + vw[p] - vw[r])));
-               if (rp_grouping_better(new_imb, new_cut, best_imb, best_cut, tol))
-               {
-                  best_imb = new_imb;
-                  best_cut = new_cut;
-                  best_b = b;
-                  best_r = r;
-               }
+               best_over = new_over;
+               best_cut = new_cut;
+               best_b = b;
+               best_r = -1;
             }
          }
-         if (best_b < 0) continue;
-         // Make the change
-         auto change = [&](const int rank, const int from, const int to) {
-            gp[rank] = to;
-            wg_sorted.erase(wg_sorted.find(wg[from]));
-            wg_sorted.erase(wg_sorted.find(wg[to]));
-            wg[from] -= vw[rank];
-            wg[to] += vw[rank];
-            wg_sorted.insert(wg[from]);
-            wg_sorted.insert(wg[to]);
-            members[from].erase(std::find(members[from].begin(), members[from].end(), rank));
-            members[to].push_back(rank);
-         };
-         change(p, a, best_b);
-         if (best_r >= 0) change(best_r, best_b, a);
-         imb = best_imb;
-         cut = best_cut;
-         improved = true;
+         // Swap p with a rank of b: every rank of a small group, else its most connected
+         // neighbours there
+         partners.clear();
+         if (members[b].size() <= small_group)
+         {
+            for (const int r : members[b]) partners.emplace_back(edge_to[r], r);
+         }
+         else
+         {
+            for (PetscInt k = xadj[p]; k < xadj[p + 1]; k++)
+            {
+               if (gp[adjncy[k]] == b) partners.emplace_back(ew[k], static_cast<int>(adjncy[k]));
+            }
+            if (partners.size() > swaps_per_group)
+            {
+               std::nth_element(partners.begin(), partners.begin() + swaps_per_group, partners.end(), std::greater<>());
+               partners.resize(swaps_per_group);
+            }
+         }
+         for (const auto &pr : partners)
+         {
+            const int r = pr.second;
+            PetscInt64 conn_ra, conn_rb;
+            conn2(r, a, b, conn_ra, conn_rb);
+            const PetscInt64 new_cut = cut + conn_pa - conn_pb + conn_rb - conn_ra + 2 * pr.first;
+            const PetscInt64 new_over = over_after(a, b, wg[a] - vw[p] + vw[r], wg[b] + vw[p] - vw[r]);
+            if (rp_grouping_better(new_over, new_cut, best_over, best_cut))
+            {
+               best_over = new_over;
+               best_cut = new_cut;
+               best_b = b;
+               best_r = r;
+            }
+         }
       }
-      if (!improved) break;
+      for (PetscInt k = xadj[p]; k < xadj[p + 1]; k++) edge_to[adjncy[k]] = 0;
+      if (best_b < 0) continue;
+      change(p, a, best_b);
+      if (best_r >= 0) change(best_r, best_b, a);
+      over = best_over;
+      cut = best_cut;
    }
 }
 
@@ -442,9 +740,7 @@ void rp_group_ranks(const int n_groups_wanted, const int exhaustive_max, const s
    const int n_ranks = static_cast<int>(vw.size());
    gp.assign(n_ranks, 0);
    n_groups = n_groups_wanted;
-   std::vector<PetscInt64> wg;
-   double imb;
-   PetscInt64 cut;
+   PetscInt64 over, cut;
    bool has_empty;
 
    // Nothing to merge
@@ -460,24 +756,26 @@ void rp_group_ranks(const int n_groups_wanted, const int exhaustive_max, const s
       return;
    }
 
+   // Groups within 20% of the average weight count as balanced enough: among those the lowest
+   // cut wins, as step 2 then evens the groups out by moving rows (rp_grouping_better)
+   const PetscInt64 limit = rp_group_limit(vw, n_groups, 1.2);
+
    // A few ranks: try every way of splitting them into exactly n_groups groups (in the order of
-   // the restricted growth strings) and keep the best balanced (to two decimals), then the lowest cut
+   // the restricted growth strings) and keep the best
    if (n_ranks <= exhaustive_max)
    {
       std::vector<int> a(n_ranks, 0);
       bool have_best = false;
-      long long best_imb = 0;
-      PetscInt64 best_cut = 0;
+      PetscInt64 best_over = 0, best_cut = 0;
       std::function<void(int, int)> rec = [&](const int i, const int m) {
          if (i == n_ranks)
          {
             if (m != n_groups) return;
-            rp_score_grouping(a, n_groups, vw, xadj, adjncy, ew, wg, imb, cut, has_empty);
-            const long long imb_round = llround(imb * 100.0);
-            if (!have_best || imb_round < best_imb || (imb_round == best_imb && cut < best_cut))
+            rp_score_grouping(a, n_groups, limit, vw, xadj, adjncy, ew, over, cut, has_empty);
+            if (!have_best || rp_grouping_better(over, cut, best_over, best_cut))
             {
                have_best = true;
-               best_imb = imb_round;
+               best_over = over;
                best_cut = cut;
                gp = a;
             }
@@ -509,7 +807,8 @@ void rp_group_ranks(const int n_groups_wanted, const int exhaustive_max, const s
          int g = total > 0 ? static_cast<int>(mid * n_groups / static_cast<long double>(total)) : 0;
          // Leave enough ranks for the groups still to come, and never skip a group
          g = std::min(g, n_groups - 1);
-         if (p > 0) g = std::min(g, t[p - 1] + 1);
+         // The first rank starts group 0 however heavy it is, so no group is left empty
+         g = p > 0 ? std::min(g, t[p - 1] + 1) : 0;
          g = std::max(g, n_groups - (n_ranks - p));
          t[p] = g;
          run += vw[p];
@@ -570,29 +869,27 @@ void rp_group_ranks(const int n_groups_wanted, const int exhaustive_max, const s
    }
 #endif
 
-   // METIS has few settings through PETSc and does poorly on a graph this small, so each
-   // candidate is then improved by moving and swapping single ranks, minimising the cut
-   // with the groups within 20% of the average (step 2 evens them out). Keep the lowest cut
-   // among those that get within that, or else the best balanced
-   const double tol = 1.2;
+   // Keep the best candidate, then improve it by moving and swapping single ranks (METIS has
+   // few settings through PETSc and does poorly on a graph this small). Only the best is
+   // refined, as the refinement is the costly part with many ranks
    int pick = -1;
-   double pick_imb = 0.0;
-   PetscInt64 pick_cut = 0;
+   PetscInt64 pick_over = 0, pick_cut = 0;
    for (size_t i = 0; i < trials.size(); i++)
    {
-      // A candidate that leaves a group empty cannot be used (the consecutive one never does)
-      rp_score_grouping(trials[i], n_groups, vw, xadj, adjncy, ew, wg, imb, cut, has_empty);
+      // A candidate that leaves a group empty cannot be used (the consecutive one never does:
+      // it starts at group 0, never skips a group and leaves enough ranks for the rest)
+      rp_score_grouping(trials[i], n_groups, limit, vw, xadj, adjncy, ew, over, cut, has_empty);
       if (has_empty) continue;
-      rp_refine_grouping(trials[i], n_groups, tol, vw, xadj, adjncy, ew);
-      rp_score_grouping(trials[i], n_groups, vw, xadj, adjncy, ew, wg, imb, cut, has_empty);
-      if (pick < 0 || rp_grouping_better(imb, cut, pick_imb, pick_cut, tol))
+      if (pick < 0 || rp_grouping_better(over, cut, pick_over, pick_cut))
       {
          pick = static_cast<int>(i);
-         pick_imb = imb;
+         pick_over = over;
          pick_cut = cut;
       }
    }
+   if (pick < 0) SETERRABORT(PETSC_COMM_SELF, PETSC_ERR_PLIB, "Device repartitioner: no rank grouping without an empty group");
    gp = trials[pick];
+   rp_refine_grouping(gp, n_groups, limit, vw, xadj, adjncy, ew);
 }
 
 // ~~~~~~~~~~~~
@@ -604,6 +901,8 @@ struct RepartitionTargets {
    // The number of local rows and the rank each one goes to
    PetscInt n = 0;
    PetscIntKokkosView newproc_d;
+   // Every row stays where it is (nothing to merge), and the Kokkos debug is on
+   bool identity = false, debug = false;
 
    // Filled by rp_number_rows
    bool numbered = false;
@@ -612,8 +911,8 @@ struct RepartitionTargets {
    PetscIntKokkosView perm_d;
    // The new global number of every local row
    PetscIntKokkosView newnum_d;
-   // One entry per segment, in increasing rank: the rank, its first place in perm_d (with the
-   // end of the last one) and on the device
+   // One entry per segment, in increasing rank: the rank, and where the segment starts in perm_d
+   // (seg_first has one more entry, n, after the last segment; seg_first_d is a device copy)
    std::vector<PetscMPIInt> seg_rank;
    std::vector<PetscInt> seg_first;
    PetscIntKokkosView seg_first_d;
@@ -656,7 +955,6 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
                const int keep_targets_int, IS *index, void **targets_handle)
 {
    (void)proc_stride;
-   const double time_start = MPI_Wtime();
    AIJDeviceAccess acc;
    aij_device_access_get(*input_mat, acc);
    MPI_Comm comm = acc.comm;
@@ -680,21 +978,14 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
 
    // The cap on the sweeps, the most ranks whose groupings are all tried in step 1 and
    // the number of (group, count) slots in a record sent back along the halo
-   const int max_sweeps = 20, exhaustive_max = 10, slots_per_record = 4;
+   // With the Kokkos debug, step 1 tries candidate groupings from 3 ranks, so the tests (at
+   // most 4 ranks) reach the code used with many ranks
+   const int max_sweeps = 20, exhaustive_max = debug_int ? 2 : 10, slots_per_record = 4;
    const int patience = 8;
    const double imb_limit = 1.05;
-   // Temporary log of the sweeps for the GPU timing runs (not documented, to be removed)
-   PetscBool log_it = PETSC_FALSE;
-   PetscCallAbort(comm, PetscOptionsHasName(NULL, NULL, "-pc_air_repartition_device_log", &log_it));
 
    // The target rank of every local row
    PetscIntKokkosView newproc_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_newproc"), n);
-
-   // The counts that come back along the halo are gathered with the halo's multi-SF, which
-   // PETSc builds from the halo and keeps with it
-   PetscSF msf;
-   PetscCallAbort(comm, PetscSFGetMultiSF(sf, &msf));
-   PetscCallAbort(comm, PetscSFSetUp(msf));
 
    // The ranks that hold rows; everyone can tell which they are from the layout
    const PetscInt *ranges;
@@ -709,17 +1000,21 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
    const int me = n > 0 ? static_cast<int>(std::lower_bound(active.begin(), active.end(), comm_rank) - active.begin()) : -1;
    // The number of groups we make
    const int n_groups_max = std::max(1, std::min(static_cast<int>(new_size), n_active));
+   // Nothing to merge (asked for at least as many ranks as hold rows, which happens when ranks
+   // were left empty by the coarsening): every row stays where it is, with no partitioning
+   const bool identity = n_groups_max >= n_active;
+   if (identity)
+   {
+      Kokkos::deep_copy(exec, newproc_d, static_cast<PetscInt>(comm_rank));
+      exec.fence();
+   }
 
-   if (n_active > 0)
+   if (n_active > 0 && !identity)
    {
       // The first active rank groups the ranks and places the groups
       const PetscMPIInt root = active[0];
       const PetscInt64 my_nnz = static_cast<PetscInt64>(acc.nnz_local) + static_cast<PetscInt64>(acc.nnz_nonlocal);
       const double avg_nnz = n > 0 ? static_cast<double>(my_nnz) / n : 0.0;
-      // Extra device memory we allocate (bytes), and the matrix's
-      PetscInt64 mem_bytes = 0;
-      const PetscInt64 mat_bytes = my_nnz * static_cast<PetscInt64>(sizeof(PetscInt) + sizeof(PetscScalar)) + \
-               2 * static_cast<PetscInt64>(n + 1) * sizeof(PetscInt);
 
       // Small host <-> device copies
       auto d2h_i64 = [&](PetscInt64 *dst, const Int64KokkosView &src, const size_t count) {
@@ -752,24 +1047,16 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
          PetscCallMPIAbort(comm, MPI_Gatherv(send.data(), send_count, MPIU_INT64, all.data(), counts.data(), displs.data(), MPIU_INT64, root, comm));
       };
 
-      // The global column of each ghost on the device
-      PetscIntKokkosView garray_d("rp_garray", ng);
-      mem_bytes += ng * sizeof(PetscInt);
-      if (ng > 0)
-      {
-         Kokkos::deep_copy(garray_d, PetscIntConstKokkosViewHost(acc.colmap, ng));
-         PetscCallAbort(comm, PetscLogCpuToGpu(ng * sizeof(PetscInt)));
-      }
-
       // ~~~~~~~~~~~~
       // Step 1: the rank graph
       // The non-zeros that point at each ghost, then at each neighbouring rank
       // (the ghosts are sorted by global column, so each rank's ghosts are together)
       // ~~~~~~~~~~~~
+      // Merging onto one rank needs only the non-zeros of each rank
       std::vector<PetscInt64> rank_graph_send;
-      if (n > 0)
+      if (n > 0) rank_graph_send.push_back(my_nnz);
+      if (n > 0 && n_groups_max > 1)
       {
-         rank_graph_send.push_back(my_nnz);
          intKokkosView ghost_count_d("rp_ghost_count", ng);
          Int64KokkosView ghost_prefix_d("rp_ghost_prefix", ng + 1);
          rp_rows_team_vector(n, avg_nnz, KOKKOS_LAMBDA(const KokkosTeamMemberType &t, const PetscInt v) {
@@ -859,12 +1146,18 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
       // A group may hold up to limit non-zeros
       const PetscInt64 limit = static_cast<PetscInt64>(floor(imb_limit * static_cast<double>(total) / G));
       const PetscInt64 avg_floor = total / G;
+      // The quality of the partition is reported with -info
+      if (total > 0)
+      {
+         const PetscInt64 wmax = *std::max_element(W.begin(), W.end());
+         PetscCallAbort(comm, PetscInfo(NULL, "Device repartitioner: %d ranks with rows into %d groups, imbalance after grouping the ranks %.4f\n", \
+                  n_active, G, static_cast<double>(wmax) * G / static_cast<double>(total)));
+      }
 
       // ~~~~~~~~~~~~
       // The group of every row (the ghosts after the local rows)
       // ~~~~~~~~~~~~
       intKokkosView lab_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_lab"), ntot);
-      mem_bytes += ntot * sizeof(int);
       Kokkos::deep_copy(exec, lab_d, me >= 0 ? static_cast<int>(grouping[1 + me]) : 0);
 
       // Sends the first n entries of data (in units of unit) to the ghosts after them
@@ -881,11 +1174,29 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
       double best_imb = 0.0;
       bool best_balanced = false;
       std::vector<PetscInt64> best_W = W;
-      int n_slots_used = 0, sweeps_done = 0;
-      PetscInt64 order_bytes = 0;
 
       if (G > 1)
       {
+         // The counts that come back along the halo are gathered with the halo's multi-SF, which
+         // PETSc builds from the halo and keeps with it
+         PetscSF msf;
+         PetscCallAbort(comm, PetscSFGetMultiSF(sf, &msf));
+         PetscCallAbort(comm, PetscSFSetUp(msf));
+
+         // The global column of each ghost on the device (a raw shell already has it there)
+         PetscIntKokkosView garray_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_garray"), ng);
+         if (ng > 0)
+         {
+            if (acc.colmap_d) {
+               Kokkos::deep_copy(exec, garray_d, Kokkos::View<const PetscInt *, DefaultMemorySpace, Kokkos::MemoryUnmanaged>(acc.colmap_d, ng));
+            }
+            else
+            {
+               Kokkos::deep_copy(exec, garray_d, PetscIntConstKokkosViewHost(acc.colmap, ng));
+               PetscCallAbort(comm, PetscLogCpuToGpu(ng * sizeof(PetscInt)));
+            }
+         }
+
          halo_forward(MPI_INT, lab_d.data(), 1);
 
          // ~~~~~~~~~~~~
@@ -900,21 +1211,21 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
          //  4. afterburner: recompute each proposal's gain assuming higher-priority neighbours move;
          //     keep proposals that do not lose
          //  5. one Allreduce: weight changes, offers to and from each group, cut, rows moved and
-         //     whether any slots overflowed. Score the current partition and keep the best
+         //     how many rows overflowed their slots. Score the current partition and keep the best
          //  6. a group offered more than its room takes the highest-gain rows first (buckets of gain;
-         //     ranks take turns in the shared bucket)
+         //     ranks take turns in the shared bucket). The buckets go only to the group's owner
+         //     (rp_owner_exchange), so their volume is what each rank offers, not every group
          //  7. move, and lock the moved rows for the next sweep
          //  8. rebalance: groups over the limit shed their cheapest rows to lighter neighbours
+         //     (again through the owners)
          //  9. send the new groups to the ghosts
-         // Stop after 20 sweeps, when nothing moved, or after 8 sweeps without improvement.
+         // So a sweep has two or three Allreduces of O(groups) numbers, plus the owner exchanges.
+         // Stop after 20 sweeps, after two sweeps in a row move nothing, or after 8 sweeps without
+         // improvement.
          // ~~~~~~~~~~~~
-         MPI_Datatype pair_type, rec_type, pair64_type;
-         MPI_Op sum_max_op;
+         MPI_Datatype pair_type, rec_type;
          PetscCallMPIAbort(comm, MPI_Type_contiguous(2, MPI_INT, &pair_type));
          PetscCallMPIAbort(comm, MPI_Type_commit(&pair_type));
-         PetscCallMPIAbort(comm, MPI_Type_contiguous(2, MPIU_INT64, &pair64_type));
-         PetscCallMPIAbort(comm, MPI_Type_commit(&pair64_type));
-         PetscCallMPIAbort(comm, MPI_Op_create(rp_sum_max_op, 1, &sum_max_op));
 
          // Why the multi-SF: a ghost's record is a list of (group, count) slots in whatever order the
          // sending rank filled them, so records from different senders cannot be added entry by entry
@@ -925,7 +1236,6 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
          PetscCallAbort(comm, PetscSFComputeDegreeBegin(sf, &degree));
          PetscCallAbort(comm, PetscSFComputeDegreeEnd(sf, &degree));
          PetscIntKokkosView moff_d("rp_moff", n + 1);
-         mem_bytes += (n + 1) * sizeof(PetscInt);
          PetscInt n_multi_scan = 0;
          if (n > 0)
          {
@@ -947,10 +1257,10 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
          // contributions pushed to them before they are summed back to their owners)
          intKokkosView g2_d("rp_g2", ntot);
          CharKokkosView st_d("rp_st", n);
-         mem_bytes += n * sizeof(int) + 2 * static_cast<PetscInt64>(ntot) * sizeof(int) + ntot * sizeof(int) + n;
          // The per-sweep reduction: the change in each group's weight, then the weight offered
          // to and leaving each group, then the cut, the rows moved and whether a slot overflowed
          const int i_cut = 3 * G, i_moved = 3 * G + 1, i_ovf = 3 * G + 2, n_red = 3 * G + 3;
+         const PetscInt64 rows_glob = acc.global_rows;
          Int64KokkosView red_d("rp_red", n_red);
          // The small uploads to the device go through one staging buffer: for each group its
          // index among the full or heavy groups (-1 if it is not one), its weight, the bucket
@@ -971,8 +1281,6 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
          Int64KokkosView hist_d;
          RpOrderScratch scratch;
          scratch.gbase = Int64KokkosView("rp_gbase", G);
-         mem_bytes += (n_red + 7 * static_cast<PetscInt64>(G)) * sizeof(PetscInt64);
-         PetscInt64 hist_bytes = 0;
 
          // The slots of every row, and the records gathered for the local rows
          // One record per row to start with, more (up to RP_MAX_SLOTS slots) if a row touches
@@ -982,7 +1290,6 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
          PetscCallMPIAbort(comm, MPI_Type_contiguous(rec, MPI_INT, &rec_type));
          PetscCallMPIAbort(comm, MPI_Type_commit(&rec_type));
          intKokkosView tab_d, mroot_d;
-         PetscInt64 tab_bytes = 0;
          auto alloc_slots = [&]() {
             const size_t n_rec = static_cast<size_t>(n_slots / chunk) * rec;
             // Free the old ones first
@@ -990,32 +1297,26 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
             mroot_d = intKokkosView();
             tab_d = intKokkosView(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_tab"), static_cast<size_t>(ntot) * n_rec);
             mroot_d = intKokkosView(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_mroot"), static_cast<size_t>(n_multi) * n_rec);
-            tab_bytes = (static_cast<PetscInt64>(ntot) + n_multi) * n_rec * sizeof(int);
          };
          alloc_slots();
 
          std::vector<PetscInt64> red_loc(n_red), red_glob(n_red);
-         std::vector<PetscInt64> rb_loc(2 * static_cast<size_t>(G)), rb_glob(2 * static_cast<size_t>(G));
-         std::vector<PetscInt64> hist_loc, hist_glob, dw_loc(G), dw_glob(G);
+         std::vector<PetscInt64> rb_loc(2 * static_cast<size_t>(G));
+         std::vector<PetscInt64> hist_loc, dw_loc(G), dw_glob(G);
 
-         // Turn taking: when more is offered than fits, the ranks are served in turn. Each rank
-         // needs the amount offered by the ranks before it: an Exscan over the matrix's comm, to
-         // which the ranks without rows add nothing. The order flips every sweep, so no rank
-         // always gets the room first. mine holds what this rank offers and total the sum over
-         // the ranks; on return mine holds what is offered ahead of this rank
-         std::vector<PetscInt64> ahead;
-         auto offered_ahead = [&](std::vector<PetscInt64> &mine, const std::vector<PetscInt64> &total_offered, const bool reverse) {
-            const PetscMPIInt count = static_cast<PetscMPIInt>(mine.size());
-            ahead.assign(mine.size(), 0);
-            PetscCallMPIAbort(comm, MPI_Exscan(mine.data(), ahead.data(), count, MPIU_INT64, MPI_SUM, comm));
-            // The result is not defined on the first rank
-            if (comm_rank == 0) ahead.assign(mine.size(), 0);
-            for (size_t i = 0; i < mine.size(); i++) mine[i] = reverse ? total_offered[i] - ahead[i] - mine[i] : ahead[i];
-         };
-         std::vector<PetscInt64> turn_mine, turn_total;
-         std::vector<int> turn_group;
+         // Turn taking: when more is offered to a group than fits, the ranks are served in turn,
+         // in increasing rank, or decreasing on odd sweeps so no rank always gets the room first.
+         // A rank's share is the room minus what the ranks ahead of it offer (not what they end up
+         // taking, which would need another round), so a shared bucket can be left part empty.
+         // This is worked out by an owner rank for each group (the first rank in it) from the
+         // offers sent to it (rp_owner_exchange), so it never needs a reduction over all groups
+         std::vector<PetscMPIInt> owner(G, -1);
+         for (int p = n_active - 1; p >= 0; p--) owner[grouping[1 + p]] = active[p];
+         // The ranks with a record for a group in turn order
+         auto in_turn = [](const int n_c, const bool rev, const int i) { return rev ? n_c - 1 - i : i; };
+         std::vector<PetscInt64> records, replies;
 
-         int sweep = 0, since = 0;
+         int sweep = 0, since = 0, quiet = 0;
          bool evaluated = false;
          while (true)
          {
@@ -1030,7 +1331,7 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
             // (RP_OWN_OVF). The cut entries are summed into red_d
             // ~~~~~~~~~~~~
             if (!last) Kokkos::deep_copy(exec, tab, 0);
-            rp_rows_team_vector(n, avg_nnz, KOKKOS_LAMBDA(const KokkosTeamMemberType &t, const PetscInt v) {
+            const PetscInt64 cut_loc = rp_rows_team_vector_sum(n, avg_nnz, KOKKOS_LAMBDA(const KokkosTeamMemberType &t, const PetscInt v, PetscInt64 &cut_sum) {
                const int lv = lab_d(v);
                PetscInt64 packed_l = 0, packed_nl = 0;
                Kokkos::parallel_reduce(Kokkos::ThreadVectorRange(t, li[v], li[v + 1]), [&](const PetscInt k, PetscInt64 &sum) {
@@ -1073,10 +1374,10 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
                Kokkos::single(Kokkos::PerThread(t), [&]() {
                   const PetscInt64 packed = packed_l + packed_nl;
                   if (!last) Kokkos::atomic_add(&tab(static_cast<PetscInt64>(v) * R), static_cast<int>(packed & 0xffffffffLL));
-                  const PetscInt64 cut_v = packed >> 32;
-                  if (cut_v != 0) Kokkos::atomic_add(&red_d(i_cut), cut_v);
+                  cut_sum += packed >> 32;
                });
             });
+            Kokkos::deep_copy(exec, Kokkos::subview(red_d, i_cut), cut_loc);
 
             if (!last)
             {
@@ -1118,8 +1419,10 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
                   tab(base) = own;
                   if (ovf)
                   {
-                     Kokkos::atomic_store(&red_d(i_ovf), PetscInt64(1));
-                     if (st_d(v) != RP_LOCKED) st_d(v) = RP_SKIP;
+                     Kokkos::atomic_add(&red_d(i_ovf), PetscInt64(1));
+                     // Also a locked row: it would be FREE after the moves, and the rebalance
+                     // must not use its incomplete counts either
+                     st_d(v) = RP_SKIP;
                      gd_d(2 * v) = 0;
                      gd_d(2 * v + 1) = -1;
                      return;
@@ -1192,16 +1495,16 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
 
                // The proposals that still do not lose, and the weight they offer to and take
                // from each group
-               Kokkos::parallel_for(Kokkos::RangePolicy<>(exec, 0, n), KOKKOS_LAMBDA(const PetscInt v) {
+               rp_rows_scratch_sum(n, red_d, KOKKOS_LAMBDA(const PetscInt v, const RpAdder &add) {
                   const int dv = gd_d(2 * v + 1);
                   if (dv >= 0 && g2_d(v) >= 0)
                   {
                      const PetscInt64 w = (li[v + 1] - li[v]) + (ni[v + 1] - ni[v]);
                      st_d(v) = RP_MOVER;
-                     Kokkos::atomic_add(&red_d(G + dv), w);
-                     Kokkos::atomic_add(&red_d(2 * G + lab_d(v)), w);
+                     add(G + dv, w);
+                     add(2 * G + lab_d(v), w);
                   }
-               });
+               }, debug_int != 0);
             }
 
             // ~~~~~~~~~~~~
@@ -1223,16 +1526,13 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
                for (int g = 0; g < G; g++) wmax = std::max(wmax, W[g]);
                const double imb = total > 0 ? static_cast<double>(wmax) * G / static_cast<double>(total) : 1.0;
                const bool balanced = imb <= imb_limit + 1e-12;
+               PetscCallAbort(comm, PetscInfo(NULL, "Device repartitioner: sweep %d imbalance %.4f cut %lld rows moved %lld rows over their slots %lld\n", \
+                        sweep, imb, static_cast<long long>(cut), static_cast<long long>(moved), static_cast<long long>(red_glob[i_ovf])));
                bool better = best_cut < 0;
                if (!better)
                {
                   better = (balanced && !best_balanced) || (balanced == best_balanced && \
                            ((balanced && cut < best_cut) || (!balanced && imb < best_imb - 1e-9)));
-               }
-               if (log_it)
-               {
-                  PetscCallAbort(comm, PetscPrintf(comm, " REPART_DEVICE after sweep %d cut %lld imb %.4f moved %lld\n", \
-                           sweep, static_cast<long long>(cut), imb, static_cast<long long>(moved)));
                }
                if (better)
                {
@@ -1247,14 +1547,18 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
                {
                   since++;
                }
-               if (sweep > 0 && (since >= patience || moved == 0)) break;
+               // Rows locked by the last moves are free again in the next sweep, so stop only
+               // after two sweeps in a row move nothing
+               quiet = moved == 0 ? quiet + 1 : 0;
+               if (sweep > 0 && (since >= patience || quiet >= 2)) break;
             }
             if (last) break;
 
-            // If a row touched more other groups than it has slots, the counts are incomplete.
-            // Double the slots (up to the cap) and redo this sweep without moving or scoring
-            // anything. At the cap, those rows just do not move this sweep
-            if (red_glob[i_ovf] != 0 && n_slots < RP_MAX_SLOTS)
+            // A row that touched more other groups than it has slots has incomplete counts, and
+            // does not move this sweep. If more than one row in rp_ovf_fraction did, double the
+            // slots on every rank (up to the cap) and redo this sweep without moving or scoring
+            // anything. A few such rows (where several groups meet) are not worth the memory
+            if (red_glob[i_ovf] * rp_ovf_fraction > rows_glob && n_slots < RP_MAX_SLOTS)
             {
                n_slots = std::min(2 * n_slots, RP_MAX_SLOTS);
                // Drop this sweep's references too, so the old tables are freed before the new ones
@@ -1290,10 +1594,8 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
                {
                   hist_d = Int64KokkosView();
                   hist_d = Int64KokkosView(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_hist"), n_hist);
-                  hist_bytes = static_cast<PetscInt64>(n_hist) * sizeof(PetscInt64);
                }
                hist_loc.assign(n_hist, 0);
-               hist_glob.assign(n_hist, 0);
                Int64KokkosView hist = hist_d;
                Kokkos::deep_copy(exec, hist, 0);
                upload(s_over, s_w);
@@ -1306,38 +1608,47 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
                   Kokkos::atomic_add(&hist(c * RP_BUCKETS + rp_loss_bucket(g2_d(v))), w);
                });
                d2h_i64(hist_loc.data(), hist, n_hist);
-               PetscCallMPIAbort(comm, MPI_Allreduce(hist_loc.data(), hist_glob.data(), static_cast<PetscMPIInt>(n_hist), MPIU_INT64, MPI_SUM, comm));
-               turn_mine.clear();
-               turn_total.clear();
-               turn_group.clear();
+               // The weight this rank offers each of those groups by gain bucket goes to the
+               // group's owner, which works out the bucket b to share out (those above it are
+               // taken whole, those below get nothing) and each rank's share of b
+               records.clear();
                for (int g = 0; g < G; g++)
                {
-                  // Every row offered to the other groups is taken
                   stage_h[s_thr + g] = -1;
                   stage_h[s_allow + g] = 0;
                   const PetscInt64 c = stage_h[s_over + g];
                   if (c < 0) continue;
+                  const PetscInt64 *h = hist_loc.data() + static_cast<size_t>(c) * RP_BUCKETS;
+                  if (std::all_of(h, h + RP_BUCKETS, [](const PetscInt64 x) { return x == 0; })) continue;
+                  records.push_back(g);
+                  records.insert(records.end(), h, h + RP_BUCKETS);
+               }
+               rp_owner_exchange(comm, owner, RP_BUCKETS, 2, records, replies, \
+                        [&](const int g, const int n_c, const PetscMPIInt *, const PetscInt64 *const *h, PetscInt64 *const *out) {
                   const PetscInt64 room = limit - W[g] + out_glob[g];
                   PetscInt64 cum = 0;
                   int b = RP_BUCKETS - 1;
                   for (; b > 0; b--)
                   {
-                     const PetscInt64 h = hist_glob[static_cast<size_t>(c) * RP_BUCKETS + b];
-                     if (cum + h > room) break;
-                     cum += h;
+                     PetscInt64 tot = 0;
+                     for (int i = 0; i < n_c; i++) tot += h[i][b];
+                     if (cum + tot > room) break;
+                     cum += tot;
                   }
-                  // The buckets above b are taken whole, b is shared out and those below get nothing
-                  stage_h[s_thr + g] = b;
-                  stage_h[s_allow + g] = room - cum;
-                  turn_group.push_back(g);
-                  turn_mine.push_back(hist_loc[static_cast<size_t>(c) * RP_BUCKETS + b]);
-                  turn_total.push_back(hist_glob[static_cast<size_t>(c) * RP_BUCKETS + b]);
-               }
-               offered_ahead(turn_mine, turn_total, reverse);
-               for (size_t i = 0; i < turn_group.size(); i++)
+                  PetscInt64 ahead = 0;
+                  for (int t = 0; t < n_c; t++)
+                  {
+                     const int i = in_turn(n_c, reverse, t);
+                     out[i][0] = b;
+                     out[i][1] = std::max<PetscInt64>(room - cum - ahead, 0);
+                     ahead += h[i][b];
+                  }
+               });
+               for (size_t i = 0; i < replies.size() / 2; i++)
                {
-                  const int g = turn_group[i];
-                  stage_h[s_allow + g] = std::max<PetscInt64>(stage_h[s_allow + g] - turn_mine[i], 0);
+                  const PetscInt64 g = records[i * (1 + RP_BUCKETS)];
+                  stage_h[s_thr + g] = replies[2 * i];
+                  stage_h[s_allow + g] = replies[2 * i + 1];
                }
                upload(s_thr, 4 * static_cast<size_t>(G));
                PetscInt64 marginal = 0;
@@ -1363,14 +1674,14 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
             }
 
             // Move the rows; they are locked for the next sweep
-            Kokkos::parallel_for(Kokkos::RangePolicy<>(exec, 0, n), KOKKOS_LAMBDA(const PetscInt v) {
+            rp_rows_scratch_sum(n, red_d, KOKKOS_LAMBDA(const PetscInt v, const RpAdder &add) {
                if (st_d(v) == RP_MOVER || st_d(v) == RP_LP_MARGINAL)
                {
                   const PetscInt64 w = (li[v + 1] - li[v]) + (ni[v + 1] - ni[v]);
                   const int dv = gd_d(2 * v + 1);
-                  Kokkos::atomic_add(&red_d(dv), w);
-                  Kokkos::atomic_add(&red_d(lab_d(v)), -w);
-                  Kokkos::atomic_add(&red_d(i_moved), PetscInt64(1));
+                  add(dv, w);
+                  add(lab_d(v), -w);
+                  add(i_moved, PetscInt64(1));
                   lab_d(v) = dv;
                   st_d(v) = RP_LOCKED;
                }
@@ -1378,7 +1689,7 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
                {
                   st_d(v) = RP_FREE;
                }
-            });
+            }, debug_int != 0);
 
             // The weights after those moves. If every group had room for all it was offered
             // they follow from the offers; otherwise they need a second reduction
@@ -1408,10 +1719,8 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
                {
                   hist_d = Int64KokkosView();
                   hist_d = Int64KokkosView(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_hist"), n_hist);
-                  hist_bytes = static_cast<PetscInt64>(n_hist) * sizeof(PetscInt64);
                }
                hist_loc.assign(n_hist, 0);
-               hist_glob.assign(n_hist, 0);
                Int64KokkosView hist = hist_d;
                Kokkos::deep_copy(exec, hist, 0);
                for (int g = 0; g < G; g++) stage_h[s_w + g] = W[g];
@@ -1447,47 +1756,48 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
                   Kokkos::atomic_add(&hist(over_d(lv) * RP_BUCKETS + rp_loss_bucket(loss)), w);
                });
 
-               // Another reduction: the weight of those rows by group and loss bucket
+               // The weight of those rows by loss bucket goes to each group's owner, which
+               // finds the bucket b to share out (the cheaper ones are shed whole, while they fit
+               // in the group's excess over the average) and each rank's share of b
                d2h_i64(hist_loc.data(), hist, n_hist);
-               PetscCallMPIAbort(comm, MPI_Allreduce(hist_loc.data(), hist_glob.data(), static_cast<PetscMPIInt>(hist_loc.size()), MPIU_INT64, MPI_SUM, comm));
-
-               // Each heavy group sheds whole buckets, cheapest first, while they fit in its
-               // excess over the average; the ranks then take turns to shed the rest from the
-               // next bucket
-               turn_mine.clear();
-               turn_total.clear();
-               turn_group.clear();
+               records.clear();
                for (int g = 0; g < G; g++)
                {
                   stage_h[s_thr + g] = 0;
                   stage_h[s_allow + g] = 0;
                   const PetscInt64 o = stage_h[s_over + g];
                   if (o < 0) continue;
+                  const PetscInt64 *h = hist_loc.data() + static_cast<size_t>(o) * RP_BUCKETS;
+                  if (std::all_of(h, h + RP_BUCKETS, [](const PetscInt64 x) { return x == 0; })) continue;
+                  records.push_back(g);
+                  records.insert(records.end(), h, h + RP_BUCKETS);
+               }
+               rp_owner_exchange(comm, owner, RP_BUCKETS, 2, records, replies, \
+                        [&](const int g, const int n_c, const PetscMPIInt *, const PetscInt64 *const *h, PetscInt64 *const *out) {
                   const PetscInt64 excess = W[g] - avg_floor;
                   PetscInt64 cum = 0;
                   int b = 0;
                   for (; b < RP_BUCKETS; b++)
                   {
-                     const PetscInt64 h = hist_glob[static_cast<size_t>(o) * RP_BUCKETS + b];
-                     if (cum + h > excess) break;
-                     cum += h;
+                     PetscInt64 tot = 0;
+                     for (int i = 0; i < n_c; i++) tot += h[i][b];
+                     if (cum + tot > excess) break;
+                     cum += tot;
                   }
-                  stage_h[s_thr + g] = b;
-                  if (b < RP_BUCKETS)
+                  PetscInt64 ahead = 0;
+                  for (int t = 0; t < n_c; t++)
                   {
-                     // What is still to shed
-                     stage_h[s_allow + g] = excess - cum;
-                     turn_group.push_back(g);
-                     turn_mine.push_back(hist_loc[static_cast<size_t>(o) * RP_BUCKETS + b]);
-                     turn_total.push_back(hist_glob[static_cast<size_t>(o) * RP_BUCKETS + b]);
+                     const int i = in_turn(n_c, reverse, t);
+                     out[i][0] = b;
+                     out[i][1] = b < RP_BUCKETS ? excess - cum - ahead : 0;
+                     if (b < RP_BUCKETS) ahead += h[i][b];
                   }
-               }
-               // Every heavy group is in turn_group unless all its buckets fit, so every rank
-               // agrees on whether this is needed
-               if (!turn_group.empty())
+               });
+               for (size_t i = 0; i < replies.size() / 2; i++)
                {
-                  offered_ahead(turn_mine, turn_total, reverse);
-                  for (size_t i = 0; i < turn_group.size(); i++) stage_h[s_allow + turn_group[i]] -= turn_mine[i];
+                  const PetscInt64 g = records[i * (1 + RP_BUCKETS)];
+                  stage_h[s_thr + g] = replies[2 * i];
+                  stage_h[s_allow + g] = replies[2 * i + 1];
                }
                upload(s_thr, 4 * static_cast<size_t>(G));
                PetscInt64 marginal = 0;
@@ -1527,35 +1837,43 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
                   upd++;
                }, taken);
                d2h_i64(rb_loc.data(), rb_d, 2 * static_cast<size_t>(G));
-               PetscCallMPIAbort(comm, MPI_Allreduce(rb_loc.data(), rb_glob.data(), G, pair64_type, sum_max_op, comm));
 
                // A receiving group takes rows up to the limit, or, if already full, up to
                // halfway between its weight and the heaviest group sending to it. That lets
-               // weight flow along a chain of full groups instead of stalling. Again the ranks
-               // take turns if there is more than fits
-               bool constrained_loc = false;
-               turn_mine.clear();
-               turn_total.clear();
-               turn_group.clear();
+               // weight flow along a chain of full groups instead of stalling; halfway is where the
+               // two would meet if all the weight came from that group. Again the ranks take
+               // turns if there is more than fits, worked out by the receiving group's owner
+               records.clear();
                for (int g = 0; g < G; g++)
                {
                   stage_h[s_allow + g] = RP_BIG;
-                  if (rb_glob[2 * g] > std::max(limit, (W[g] + rb_glob[2 * g + 1]) / 2) - W[g])
-                  {
-                     turn_group.push_back(g);
-                     turn_mine.push_back(rb_loc[2 * g]);
-                     turn_total.push_back(rb_glob[2 * g]);
-                     if (rb_loc[2 * g] > 0) constrained_loc = true;
-                  }
+                  if (rb_loc[2 * g] == 0) continue;
+                  records.push_back(g);
+                  records.push_back(rb_loc[2 * g]);
+                  records.push_back(rb_loc[2 * g + 1]);
                }
-               if (!turn_group.empty())
-               {
-                  offered_ahead(turn_mine, turn_total, reverse);
-                  for (size_t i = 0; i < turn_group.size(); i++)
+               rp_owner_exchange(comm, owner, 2, 1, records, replies, \
+                        [&](const int g, const int n_c, const PetscMPIInt *, const PetscInt64 *const *h, PetscInt64 *const *out) {
+                  PetscInt64 tot = 0, heaviest = 0;
+                  for (int i = 0; i < n_c; i++)
                   {
-                     const int g = turn_group[i];
-                     stage_h[s_allow + g] = std::max<PetscInt64>(std::max(limit, (W[g] + rb_glob[2 * g + 1]) / 2) - W[g] - turn_mine[i], 0);
+                     tot += h[i][0];
+                     heaviest = std::max(heaviest, h[i][1]);
                   }
+                  const PetscInt64 cap = std::max(limit, (W[g] + heaviest) / 2) - W[g];
+                  PetscInt64 ahead = 0;
+                  for (int t = 0; t < n_c; t++)
+                  {
+                     const int i = in_turn(n_c, reverse, t);
+                     out[i][0] = tot > cap ? std::max<PetscInt64>(cap - ahead, 0) : RP_BIG;
+                     ahead += h[i][0];
+                  }
+               });
+               bool constrained_loc = false;
+               for (size_t i = 0; i < replies.size(); i++)
+               {
+                  stage_h[s_allow + records[3 * i]] = replies[i];
+                  if (replies[i] < RP_BIG) constrained_loc = true;
                }
                // Only this rank's rows are refused here, so only the ranks that offer too much look
                if (constrained_loc)
@@ -1568,34 +1886,30 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
                      return rp_key(dv, gd_d(2 * v), v);
                   }, false, allow_d, st_d, RP_FREE, li, ni, scratch);
                }
-               Kokkos::parallel_for(Kokkos::RangePolicy<>(exec, 0, n), KOKKOS_LAMBDA(const PetscInt v) {
+               rp_rows_scratch_sum(n, red_d, KOKKOS_LAMBDA(const PetscInt v, const RpAdder &add) {
                   if (st_d(v) != RP_RB_TAKEN) return;
                   const PetscInt64 w = (li[v + 1] - li[v]) + (ni[v + 1] - ni[v]);
                   const int dv = gd_d(2 * v + 1);
-                  Kokkos::atomic_add(&red_d(dv), w);
-                  Kokkos::atomic_add(&red_d(lab_d(v)), -w);
-                  Kokkos::atomic_add(&red_d(i_moved), PetscInt64(1));
+                  add(dv, w);
+                  add(lab_d(v), -w);
+                  add(i_moved, PetscInt64(1));
                   lab_d(v) = dv;
                   st_d(v) = RP_LOCKED;
-               });
+               }, debug_int != 0);
             }
 
             // The new groups go to the ghosts
             halo_forward(MPI_INT, lab_d.data(), 1);
             sweep++;
          }
-         sweeps_done = sweep;
-         n_slots_used = n_slots;
-         order_bytes = scratch.bytes;
-         mem_bytes += tab_bytes + hist_bytes + order_bytes;
 
          // Back to the best partition seen
          Kokkos::deep_copy(exec, Kokkos::subview(lab_d, std::make_pair(static_cast<size_t>(0), static_cast<size_t>(n))), best_d);
+         PetscCallAbort(comm, PetscInfo(NULL, "Device repartitioner: kept imbalance %.4f cut %lld after %d sweeps with %d slots\n", \
+                  best_imb, static_cast<long long>(best_cut), sweep, n_slots));
 
          PetscCallMPIAbort(comm, MPI_Type_free(&pair_type));
-         PetscCallMPIAbort(comm, MPI_Type_free(&pair64_type));
          PetscCallMPIAbort(comm, MPI_Type_free(&rec_type));
-         PetscCallMPIAbort(comm, MPI_Op_free(&sum_max_op));
       }
 
       // ~~~~~~~~~~~~
@@ -1646,10 +1960,10 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
          if (n > 0)
          {
             Int64KokkosView overlap_d("rp_overlap", G);
-            Kokkos::parallel_for(Kokkos::RangePolicy<>(exec, 0, n), KOKKOS_LAMBDA(const PetscInt v) {
+            rp_rows_scratch_sum(n, overlap_d, KOKKOS_LAMBDA(const PetscInt v, const RpAdder &add) {
                const PetscInt64 w = (li[v + 1] - li[v]) + (ni[v + 1] - ni[v]);
-               Kokkos::atomic_add(&overlap_d(lab_d(v)), w);
-            });
+               add(lab_d(v), w);
+            }, debug_int != 0);
             d2h_i64(overlap.data(), overlap_d, G);
          }
          for (int g = 0; g < G; g++)
@@ -1709,20 +2023,6 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
          });
          exec.fence();
       }
-
-      if (log_it)
-      {
-         // The ranks without rows count in the totals but not in the worst ratio
-         PetscInt64 mem_loc[2] = {mem_bytes, mat_bytes}, mem_sum[2], mem_ratio_max;
-         PetscInt64 mem_ratio_loc = n > 0 ? (1000 * mem_bytes) / mat_bytes : 0;
-         PetscCallMPIAbort(comm, MPI_Allreduce(mem_loc, mem_sum, 2, MPIU_INT64, MPI_SUM, comm));
-         PetscCallMPIAbort(comm, MPI_Allreduce(&mem_ratio_loc, &mem_ratio_max, 1, MPIU_INT64, MPI_MAX, comm));
-         PetscCallAbort(comm, PetscPrintf(comm, " REPART_DEVICE active ranks %d groups %d sweeps %d slots %d cut %lld imb %.4f raw shell %d time %.6f\n", \
-                  n_active, G, sweeps_done, n_slots_used, static_cast<long long>(best_cut), best_imb, acc.raw ? 1 : 0, MPI_Wtime() - time_start));
-         PetscCallAbort(comm, PetscPrintf(comm, " REPART_DEVICE extra device bytes %lld matrix bytes %lld ratio %.4f worst rank %.4f\n", \
-                  static_cast<long long>(mem_sum[0]), static_cast<long long>(mem_sum[1]), \
-                  static_cast<double>(mem_sum[0]) / static_cast<double>(mem_sum[1]), static_cast<double>(mem_ratio_max) / 1000.0));
-      }
    }
    aij_device_access_restore(acc);
 
@@ -1736,6 +2036,8 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
       PetscCallAbort(comm, PetscCommDuplicate(comm, &targets->comm, NULL));
       targets->n = n;
       targets->newproc_d = newproc_d;
+      targets->identity = identity;
+      targets->debug = debug_int != 0;
       *targets_handle = targets;
    }
    else
@@ -1769,7 +2071,8 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
 //    the same layout. The roots and leaves of a PetscSF are chunks of a fixed number of entries
 //    (about rp_rows_per_chunk average rows), so its graph on the host is a fraction of the
 //    number of rows and never of the nonzeros; each target's part is padded to whole chunks.
-//    The rows that stay on this rank never go through a PetscSF: they are packed straight into
+//    If any two ranks would exchange more than rp_max_message_bytes, every rank sends its
+//    chunks in that many rounds (one PetscSF per round). The rows that stay on this rank never go through a PetscSF: they are packed straight into
 //    a "self" buffer that the unpacking reads as if it had arrived.
 // 4. Moving: the lengths go first. Then one matrix at a time, so only one matrix's buffers
 //    exist at once: its columns are packed and sent, then its values, after which the old
@@ -1784,8 +2087,10 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
 // Device memory on top of the matrices, for the matrix being moved: the send buffer (the
 // entries going to other ranks), the self buffer (those staying) and the receive buffer (those
 // arriving), for the columns and then the values (the column send buffer is freed before the
-// values are packed), then the new blocks, one sorted copy of the off-rank columns and what the
-// row sort uses.
+// values are packed). The columns that arrived are split into the new blocks and freed before
+// the new values are made, so the arrived columns and values and both new arrays never all
+// exist at once (plus a bit per entry). Then one sorted copy of the off-rank columns and the
+// row sort.
 //
 // Every rank makes the same PetscSF and MPI calls in the same order, with or without rows
 // before or after the move.
@@ -1795,7 +2100,10 @@ namespace {
 
 // Chunks of the entry PetscSFs hold about this many average rows, and chunks of the row length
 // PetscSF this many rows
-constexpr PetscInt64 rp_rows_per_chunk = 8, rp_rows_per_len_chunk = 64;
+constexpr PetscInt64 rp_rows_per_chunk = 64, rp_rows_per_len_chunk = 512;
+// The most bytes one rank sends another in one message: more goes in several rounds (very
+// large GPU-aware MPI messages are a known weak spot)
+constexpr PetscInt64 rp_max_message_bytes = PetscInt64(1) << 30;
 // The largest chunk, so its size stays an int for MPI_Type_contiguous and a chunk stays a
 // modest message unit even with very long rows
 constexpr PetscInt64 rp_max_chunk = PetscInt64(1) << 24;
@@ -1878,7 +2186,8 @@ struct RpStream {
    std::vector<PetscInt64> seg_unit0, src_unit0;
    // The chunks of the send and receive buffers, and the units in the self buffer
    PetscInt64 n_roots = 0, n_leaves = 0, self_units = 0;
-   PetscSF sf = NULL;
+   // One PetscSF per round: each round sends at most rp_max_message_bytes between two ranks
+   std::vector<PetscSF> sfs;
    MPI_Datatype int_chunk = MPI_DATATYPE_NULL, scalar_chunk = MPI_DATATYPE_NULL;
 };
 
@@ -1905,7 +2214,7 @@ void rp_stream_send_layout(RpStream &st, const PetscInt self_s)
 // Places each source's units in the receive buffer the same way, and makes the PetscSF whose
 // leaves are the chunks we receive, each pointing at the chunk it comes from (src_chunk0: the
 // first chunk of our part of each source's send buffer). Collective
-void rp_stream_recv_sf(RpStream &st, MPI_Comm comm, const std::vector<PetscMPIInt> &src_rank, const PetscInt self_q, \
+void rp_stream_recv_sf(RpStream &st, MPI_Comm comm, const PetscInt64 max_message_bytes, const std::vector<PetscMPIInt> &src_rank, const PetscInt self_q, \
          const std::vector<PetscInt64> &src_chunk0)
 {
    const PetscInt n_src = static_cast<PetscInt>(src_rank.size());
@@ -1922,40 +2231,72 @@ void rp_stream_recv_sf(RpStream &st, MPI_Comm comm, const std::vector<PetscMPIIn
    if (st.n_roots > static_cast<PetscInt64>(PETSC_INT_MAX) || st.n_leaves > static_cast<PetscInt64>(PETSC_INT_MAX)) {
       SETERRABORT(comm, PETSC_ERR_SUP, "Device migration: too many chunks for PetscInt");
    }
-   PetscSFNode *remote;
-   PetscCallAbort(comm, PetscMalloc1(st.n_leaves, &remote));
+   // The rounds: every rank does the same number, set by the largest message anywhere
+   const PetscInt64 unit_bytes = std::max<PetscInt64>(sizeof(PetscInt), sizeof(PetscScalar));
+   const PetscInt64 chunks_per_round = std::max<PetscInt64>(1, max_message_bytes / (st.chunk * unit_bytes));
+   PetscInt64 most_chunks = 0, most_chunks_glob = 0;
    for (PetscInt q = 0; q < n_src; q++)
    {
-      if (q == self_q) continue;
-      const PetscInt64 chunks = (st.src_units[q] + st.chunk - 1) / st.chunk;
-      for (PetscInt64 c = 0; c < chunks; c++)
-      {
-         remote[src_leaf0[q] + c].rank = src_rank[q];
-         remote[src_leaf0[q] + c].index = static_cast<PetscInt>(src_chunk0[q] + c);
-      }
+      if (q != self_q) most_chunks = std::max(most_chunks, (st.src_units[q] + st.chunk - 1) / st.chunk);
    }
-   PetscCallAbort(comm, PetscSFCreate(comm, &st.sf));
-   PetscCallAbort(comm, PetscSFSetGraph(st.sf, static_cast<PetscInt>(st.n_roots), static_cast<PetscInt>(st.n_leaves), NULL, PETSC_OWN_POINTER, \
-            remote, PETSC_OWN_POINTER));
-   PetscCallAbort(comm, PetscSFSetUp(st.sf));
+   PetscCallMPIAbort(comm, MPI_Allreduce(&most_chunks, &most_chunks_glob, 1, MPIU_INT64, MPI_MAX, comm));
+   const PetscInt64 n_rounds = std::max<PetscInt64>(1, (most_chunks_glob + chunks_per_round - 1) / chunks_per_round);
+   st.sfs.assign(n_rounds, NULL);
+   for (PetscInt64 round = 0; round < n_rounds; round++)
+   {
+      // The chunks [c0, c1) of every source go in this round
+      const PetscInt64 c0 = round * chunks_per_round, c1 = c0 + chunks_per_round;
+      PetscInt64 n_round = 0;
+      for (PetscInt q = 0; q < n_src; q++)
+      {
+         if (q == self_q) continue;
+         const PetscInt64 chunks = (st.src_units[q] + st.chunk - 1) / st.chunk;
+         n_round += std::max<PetscInt64>(0, std::min(chunks, c1) - c0);
+      }
+      PetscSFNode *remote;
+      PetscInt *leaf = NULL;
+      PetscCallAbort(comm, PetscMalloc1(n_round, &remote));
+      if (n_rounds > 1) PetscCallAbort(comm, PetscMalloc1(n_round, &leaf));
+      PetscInt64 i = 0;
+      for (PetscInt q = 0; q < n_src; q++)
+      {
+         if (q == self_q) continue;
+         const PetscInt64 chunks = (st.src_units[q] + st.chunk - 1) / st.chunk;
+         for (PetscInt64 c = c0; c < std::min(chunks, c1); c++, i++)
+         {
+            remote[i].rank = src_rank[q];
+            remote[i].index = static_cast<PetscInt>(src_chunk0[q] + c);
+            if (leaf) leaf[i] = static_cast<PetscInt>(src_leaf0[q] + c);
+         }
+      }
+      // With one round the leaves are all the chunks in order (no leaf indices needed)
+      PetscCallAbort(comm, PetscSFCreate(comm, &st.sfs[round]));
+      PetscCallAbort(comm, PetscSFSetGraph(st.sfs[round], static_cast<PetscInt>(st.n_roots), static_cast<PetscInt>(n_round), leaf, \
+               PETSC_OWN_POINTER, remote, PETSC_OWN_POINTER));
+      PetscCallAbort(comm, PetscSFSetUp(st.sfs[round]));
+   }
    PetscCallMPIAbort(comm, MPI_Type_contiguous(static_cast<PetscMPIInt>(st.chunk), MPIU_INT, &st.int_chunk));
    PetscCallMPIAbort(comm, MPI_Type_commit(&st.int_chunk));
    PetscCallMPIAbort(comm, MPI_Type_contiguous(static_cast<PetscMPIInt>(st.chunk), MPIU_SCALAR, &st.scalar_chunk));
    PetscCallMPIAbort(comm, MPI_Type_commit(&st.scalar_chunk));
 }
 
-// Sends the chunks of send to recv along the stream's PetscSF (device memory). Collective
+// Sends the chunks of send to recv along the stream's PetscSFs (device memory). Collective
 void rp_stream_send(const RpStream &st, MPI_Comm comm, MPI_Datatype chunk_type, const void *send, void *recv)
 {
-   PetscCallAbort(comm, sf_sync_before_begin_kokkos());
-   PetscCallAbort(comm, PetscSFBcastWithMemTypeBegin(st.sf, chunk_type, PETSC_MEMTYPE_KOKKOS, send, PETSC_MEMTYPE_KOKKOS, recv, MPI_REPLACE));
-   PetscCallAbort(comm, PetscSFBcastEnd(st.sf, chunk_type, send, recv, MPI_REPLACE));
-   PetscCallAbort(comm, sf_sync_after_end_kokkos());
+   for (const PetscSF sf : st.sfs)
+   {
+      PetscCallAbort(comm, sf_sync_before_begin_kokkos());
+      PetscCallAbort(comm, PetscSFBcastWithMemTypeBegin(sf, chunk_type, PETSC_MEMTYPE_KOKKOS, send, PETSC_MEMTYPE_KOKKOS, recv, MPI_REPLACE));
+      PetscCallAbort(comm, PetscSFBcastEnd(sf, chunk_type, send, recv, MPI_REPLACE));
+      PetscCallAbort(comm, sf_sync_after_end_kokkos());
+   }
 }
 
 void rp_stream_destroy(RpStream &st, MPI_Comm comm)
 {
-   PetscCallAbort(comm, PetscSFDestroy(&st.sf));
+   for (PetscSF &sf : st.sfs) PetscCallAbort(comm, PetscSFDestroy(&sf));
+   st.sfs.clear();
    if (st.int_chunk != MPI_DATATYPE_NULL) PetscCallMPIAbort(comm, MPI_Type_free(&st.int_chunk));
    if (st.scalar_chunk != MPI_DATATYPE_NULL) PetscCallMPIAbort(comm, MPI_Type_free(&st.scalar_chunk));
 }
@@ -2167,6 +2508,12 @@ PETSC_INTERN void repartition_targets_index_kokkos(void **targets_handle, IS *in
    rp_index_from_targets(T.comm, T.n, T.newproc_d, index);
 }
 
+// Does every row stay where it is
+PETSC_VISIBILITY_INTERNAL bool repartition_identity_kokkos(void *targets_handle)
+{
+   return static_cast<RepartitionTargets *>(targets_handle)->identity;
+}
+
 // For Fortran: frees a targets handle
 PETSC_INTERN void repartition_targets_free_kokkos(void **targets_handle)
 {
@@ -2206,6 +2553,24 @@ PETSC_INTERN void repartition_migrate_kokkos(void **targets_handle, Mat *A, cons
    }
    const int nm = static_cast<int>(moves.size());
    if (nm == 0) return;
+   // Nothing moves: with replace the matrices are kept as they are, otherwise the caller gets
+   // a copy of each, as it would of a moved matrix
+   if (T.identity)
+   {
+      PetscCallAbort(comm, PetscInfo(NULL, "Device migration: every row stays where it is\n"));
+      if (!replace_int)
+      {
+         for (auto &mv : moves)
+         {
+            Mat copy;
+            raw_shell_copy_kokkos(mv.mat, &copy);
+            *mv.mat = copy;
+         }
+      }
+      return;
+   }
+   // Only shown with -info (the tests check the device path was taken)
+   PetscCallAbort(comm, PetscInfo(NULL, "Device migration of %d agglomerated matrices\n", nm));
 
    // ~~~~~~~~~~~~
    // Step 1: the new numbering
@@ -2357,7 +2722,9 @@ PETSC_INTERN void repartition_migrate_kokkos(void **targets_handle, Mat *A, cons
       {
          if (q != self_q && src_chunk0[0][q] < 0) SETERRABORT(comm, PETSC_ERR_PLIB, "Device migration: a source rank sent no entry counts");
       }
-      for (int i = 0; i < n_streams; i++) rp_stream_recv_sf(streams[i], comm, T.src_rank, self_q, src_chunk0[i]);
+      // With the Kokkos debug small messages, so the tests send in several rounds
+      const PetscInt64 max_message_bytes = T.debug ? 4096 : rp_max_message_bytes;
+      for (int i = 0; i < n_streams; i++) rp_stream_recv_sf(streams[i], comm, max_message_bytes, T.src_rank, self_q, src_chunk0[i]);
    }
 
    // The small arrays the kernels need, in one copy to the device. "Pack" bases are per
@@ -2469,19 +2836,22 @@ PETSC_INTERN void repartition_migrate_kokkos(void **targets_handle, Mat *A, cons
       Kokkos::View<PetscScalar *> self_val_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_self_val"), es.self_units);
       {
          Kokkos::View<PetscScalar *> send_val_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_send_val"), es.n_roots * es.chunk);
-         PetscScalar *send = send_val_d.data(), *self = self_val_d.data();
-         const PetscInt *li = mv.acc.local_i, *ni = mv.acc.nonlocal_i;
-         auto la = mv.acc.local_vals, na = mv.acc.nonlocal_vals;
-         auto ptr_d = mv.ptr_d;
-         rp_rows_team_vector(n, mv.avg_row, KOKKOS_LAMBDA(const KokkosTeamMemberType &t, const PetscInt k) {
-            const PetscInt r = perm_d(k);
-            const PetscInt s = rp_segment_of(seg_first_d, n_seg, k);
-            const PetscInt n_l = li[r + 1] - li[r], n_nl = ni[r + 1] - ni[r];
-            PetscScalar *buf = (s == self_s ? self : send) + pack_d(s) + ptr_d(k);
-            Kokkos::parallel_for(Kokkos::ThreadVectorRange(t, n_l + n_nl), [&](const PetscInt e) {
-               buf[e] = e < n_l ? la(li[r] + e) : na(ni[r] + e - n_l);
+         // In its own scope, so these copies of the old matrix's views go before it is freed
+         {
+            PetscScalar *send = send_val_d.data(), *self = self_val_d.data();
+            const PetscInt *li = mv.acc.local_i, *ni = mv.acc.nonlocal_i;
+            auto la = mv.acc.local_vals, na = mv.acc.nonlocal_vals;
+            auto ptr_d = mv.ptr_d;
+            rp_rows_team_vector(n, mv.avg_row, KOKKOS_LAMBDA(const KokkosTeamMemberType &t, const PetscInt k) {
+               const PetscInt r = perm_d(k);
+               const PetscInt s = rp_segment_of(seg_first_d, n_seg, k);
+               const PetscInt n_l = li[r + 1] - li[r], n_nl = ni[r + 1] - ni[r];
+               PetscScalar *buf = (s == self_s ? self : send) + pack_d(s) + ptr_d(k);
+               Kokkos::parallel_for(Kokkos::ThreadVectorRange(t, n_l + n_nl), [&](const PetscInt e) {
+                  buf[e] = e < n_l ? la(li[r] + e) : na(ni[r] + e - n_l);
+               });
             });
-         });
+         }
          rp_zero_ranges(send_val_d, small.get(off_pad_begin[1 + m], n_seg), small.get(off_pad_end[1 + m], n_seg));
          exec.fence();
 
@@ -2518,7 +2888,6 @@ PETSC_INTERN void repartition_migrate_kokkos(void **targets_handle, Mat *A, cons
       // Count the entries of each row in the columns we own and in the others
       const PetscInt col_start = mv.col_start, col_end = mv.col_end;
       const PetscInt *col_recv = recv_col_d.data(), *col_self = self_col_d.data();
-      const PetscScalar *val_recv = recv_val_d.data(), *val_self = self_val_d.data();
       auto unpack_d = small.get(off_ent_unpack[m], n_src);
       Kokkos::View<PetscInt *> i_l_d(Kokkos::view_alloc(exec, "rp_i_l"), new_n + 1), i_nl_d(Kokkos::view_alloc(exec, "rp_i_nl"), new_n + 1);
       rp_rows_team_vector(new_n, avg_recv, KOKKOS_LAMBDA(const KokkosTeamMemberType &t, const PetscInt r) {
@@ -2547,16 +2916,15 @@ PETSC_INTERN void repartition_migrate_kokkos(void **targets_handle, Mat *A, cons
          SETERRABORT(comm, PETSC_ERR_SUP, "Device migration: too many entries on one rank for PetscInt");
       }
 
-      // Split every row into the two blocks; the off-rank columns stay global for now
+      // Split the columns of every row into the two blocks (the off-rank columns stay global for
+      // now), keeping one bit per entry for whether it went to the local block. The columns
+      // that arrived can then go before the values are split, which lowers the peak memory
       Kokkos::View<PetscInt *> j_l_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, exec, "rp_j_l"), nnz_l);
       Kokkos::View<PetscInt *> j_nl_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, exec, "rp_j_nl"), nnz_nl);
-      Kokkos::View<PetscScalar *> a_l_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, exec, "rp_a_l"), nnz_l);
-      Kokkos::View<PetscScalar *> a_nl_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, exec, "rp_a_nl"), nnz_nl);
+      Kokkos::View<uint32_t *> local_bit_d(Kokkos::view_alloc(exec, "rp_local_bit"), (ent_total + 31) / 32);
       rp_rows_team_vector(new_n, avg_recv, KOKKOS_LAMBDA(const KokkosTeamMemberType &t, const PetscInt r) {
          const PetscInt q = rp_segment_of(src_row0_d, n_src, r);
-         const PetscInt64 at = unpack_d(q) + ptr_d(r);
-         const PetscInt *cols = (q == self_q ? col_self : col_recv) + at;
-         const PetscScalar *vals = (q == self_q ? val_self : val_recv) + at;
+         const PetscInt *cols = (q == self_q ? col_self : col_recv) + unpack_d(q) + ptr_d(r);
          const PetscInt len = static_cast<PetscInt>(ptr_d(r + 1) - ptr_d(r));
          const PetscInt out_l = i_l_d(r), out_nl = i_nl_d(r);
          // The scan counts the entries in our columns before each entry, which places both kinds
@@ -2568,21 +2936,41 @@ PETSC_INTERN void repartition_migrate_kokkos(void **targets_handle, Mat *A, cons
                if (local)
                {
                   j_l_d(out_l + n_l) = c - col_start;
-                  a_l_d(out_l + n_l) = vals[e];
+                  const PetscInt64 bit = ptr_d(r) + e;
+                  Kokkos::atomic_or(&local_bit_d(bit >> 5), uint32_t(1) << (bit & 31));
                }
-               else
-               {
-                  j_nl_d(out_nl + e - n_l) = c;
-                  a_nl_d(out_nl + e - n_l) = vals[e];
-               }
+               else j_nl_d(out_nl + e - n_l) = c;
+            }
+            if (local) n_l++;
+         });
+      });
+      exec.fence();
+      recv_col_d = PetscIntKokkosView();
+      self_col_d = PetscIntKokkosView();
+
+      // Then the values the same way
+      const PetscScalar *val_recv = recv_val_d.data(), *val_self = self_val_d.data();
+      Kokkos::View<PetscScalar *> a_l_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, exec, "rp_a_l"), nnz_l);
+      Kokkos::View<PetscScalar *> a_nl_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, exec, "rp_a_nl"), nnz_nl);
+      rp_rows_team_vector(new_n, avg_recv, KOKKOS_LAMBDA(const KokkosTeamMemberType &t, const PetscInt r) {
+         const PetscInt q = rp_segment_of(src_row0_d, n_src, r);
+         const PetscScalar *vals = (q == self_q ? val_self : val_recv) + unpack_d(q) + ptr_d(r);
+         const PetscInt len = static_cast<PetscInt>(ptr_d(r + 1) - ptr_d(r));
+         const PetscInt out_l = i_l_d(r), out_nl = i_nl_d(r);
+         Kokkos::parallel_scan(Kokkos::ThreadVectorRange(t, len), [&](const PetscInt e, PetscInt &n_l, const bool final) {
+            const PetscInt64 bit = ptr_d(r) + e;
+            const bool local = (local_bit_d(bit >> 5) >> (bit & 31)) & 1u;
+            if (final)
+            {
+               if (local) a_l_d(out_l + n_l) = vals[e];
+               else a_nl_d(out_nl + e - n_l) = vals[e];
             }
             if (local) n_l++;
          });
       });
       exec.fence();
       // The buffers are done with
-      recv_col_d = PetscIntKokkosView();
-      self_col_d = PetscIntKokkosView();
+      local_bit_d = Kokkos::View<uint32_t *>();
       recv_val_d = Kokkos::View<PetscScalar *>();
       self_val_d = Kokkos::View<PetscScalar *>();
 
@@ -2664,6 +3052,12 @@ PETSC_INTERN void repartition_migrate_kokkos(void **targets_handle, Mat *A, cons
    (void)move_r_int;
    (void)replace_int;
    SETERRABORT(PETSC_COMM_SELF, PETSC_ERR_SUP, "The device repartitioner needs MPI");
+}
+
+PETSC_VISIBILITY_INTERNAL bool repartition_identity_kokkos(void *targets_handle)
+{
+   (void)targets_handle;
+   return true;
 }
 
 PETSC_VISIBILITY_INTERNAL void repartition_numbering_kokkos(void *targets_handle, PetscIntKokkosView &newnum_d, PetscInt &new_local, PetscInt &new_start)

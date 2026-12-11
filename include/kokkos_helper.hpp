@@ -111,6 +111,8 @@ PETSC_VISIBILITY_INTERNAL void sorted_unique_kokkos(PetscIntKokkosView vals_d, P
 // local size and first global row of this rank, from the targets handle of the device
 // partitioner (Repartitionk). Collective the first time it is called for a handle
 PETSC_VISIBILITY_INTERNAL void repartition_numbering_kokkos(void *targets_handle, PetscIntKokkosView &newnum_d, PetscInt &new_local, PetscInt &new_start);
+// Does every row stay where it is in a targets handle (nothing was merged) (Repartitionk)
+PETSC_VISIBILITY_INTERNAL bool repartition_identity_kokkos(void *targets_handle);
 
 extern intKokkosView cf_markers_local_d;
 extern PetscScalarKokkosView diag_dom_ratio_local_d;

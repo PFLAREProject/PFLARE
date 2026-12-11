@@ -3832,7 +3832,7 @@ static PetscErrorCode PCView_AIR_c(PC pc, PetscViewer viewer)
       PetscCall(PCAIRGetProcessorAgglomFactor(pc, &input_int));
       PetscCall(PCAIRGetProcessEqLimit(pc, &input_int_two));
       PetscCall(PCAIRGetProcessorAgglomType(pc, &agglom_type));
-      if (flg) PetscCall(PetscViewerASCIIPrintf(viewer, "  Processor agglomeration with factor=%" PetscInt_FMT ", ratio=%f and eq limit=%" PetscInt_FMT ", partitioned with %s \n", input_int, input_real, input_int_two, agglom_type == AIR_PROC_AGGLOM_DEVICE ? "the device partitioner" : "ParMETIS"));
+      if (flg) PetscCall(PetscViewerASCIIPrintf(viewer, "  Processor agglomeration with factor=%" PetscInt_FMT ", ratio=%f and eq limit=%" PetscInt_FMT ", partitioned with %s \n", input_int, input_real, input_int_two, agglom_type == AIR_PROC_AGGLOM_DEVICE ? "the device partitioner (ParMETIS for non-Kokkos matrices)" : "ParMETIS"));
       PetscCall(PCAIRGetSubcomm(pc, &flg));
       if (flg) PetscCall(PetscViewerASCIIPrintf(viewer, "  Polynomial coefficients calculated on subcomm \n"));
       
