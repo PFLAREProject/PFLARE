@@ -32,7 +32,10 @@ PETSC_INTERN void raw_shell_copy_kokkos(Mat *A, Mat *B);
 //   (rp_refine_grouping, about linear in the number of ranks). Both keep the lowest cut among
 //   groupings with every group within 20% of the average (rp_grouping_better). Merging onto
 //   one rank skips all of this. Every row starts in its rank's group.
-// Step 2 (device, up to 20 sweeps): rows near group boundaries move, in the style of Jet.
+// Step 2a (flow, only if a group is over 1.05x the average): the group weights are evened
+//   out by a diffusion on the graph of groups, moving whole layers of rows inward from the
+//   group boundaries (see "Flow" before the sweeps).
+// Step 2b (device, up to 20 sweeps): rows near group boundaries move, in the style of Jet.
 //   Each sweep counts the connections of each row to every group (its own entries and the
 //   entries pointing at it), proposes moves that gain, rechecks each proposal assuming
 //   higher-priority neighbours also move (the "afterburner"), lets each group take rows only
@@ -72,6 +75,9 @@ constexpr int RP_OWN_OVF = std::numeric_limits<int>::min(), RP_OWN_MASK = std::n
 constexpr int RP_MAX_SLOTS = 16;
 // The slots only grow if more than one row in this many touches more groups than they hold
 constexpr PetscInt64 rp_ovf_fraction = 100;
+// Flow (see "Flow: before the sweeps"): at most this many rounds, layers labelled between
+// communications, layers in all, and iterations of the diffusion solve
+constexpr int rp_flow_rounds = 3, rp_flow_batch = 32, rp_flow_max_layers = 8192, rp_flow_cg_its = 2000;
 // Sort keys are group (20 bits), priority (12 bits), local row (32 bits)
 constexpr int RP_PRIO_MAX = 4095;
 constexpr uint64_t RP_NOKEY = ~uint64_t(0);
@@ -179,16 +185,15 @@ struct RpAdder {
 // rank's rows only touch a few entries even when out is long (one per group), so a long out
 // is summed in a small hash table rather than densely
 template <class Body>
-void rp_rows_scratch_sum(const PetscInt n, const Int64KokkosView &out, const Body &body, const bool debug)
+void rp_rows_scratch_sum(const PetscInt n, const Int64KokkosView &out, const Body &body)
 {
    const size_t m = out.extent(0);
    if (n == 0 || m == 0) return;
    auto exec = PetscGetKokkosExecutionSpace();
    using ScratchI64 = Kokkos::View<PetscInt64 *, ScratchSpace, Kokkos::MemoryUnmanaged>;
    using ScratchInt = Kokkos::View<int *, ScratchSpace, Kokkos::MemoryUnmanaged>;
-   // With the Kokkos debug a tiny hash table, so the tests reach the hashing and its fallback
-   const int hash_size = debug ? 4 : 1024;
-   const bool dense = !debug && m <= static_cast<size_t>(hash_size);
+   const int hash_size = 1024;
+   const bool dense = m <= static_cast<size_t>(hash_size);
    const size_t bytes = dense ? ScratchI64::shmem_size(m) : ScratchI64::shmem_size(hash_size) + ScratchInt::shmem_size(hash_size);
    const PetscInt rows_per_team = 2048;
    const int league_size = static_cast<int>((n + rows_per_team - 1) / rows_per_team);
@@ -901,8 +906,8 @@ struct RepartitionTargets {
    // The number of local rows and the rank each one goes to
    PetscInt n = 0;
    PetscIntKokkosView newproc_d;
-   // Every row stays where it is (nothing to merge), and the Kokkos debug is on
-   bool identity = false, debug = false;
+   // Every row stays where it is (nothing to merge)
+   bool identity = false;
 
    // Filled by rp_number_rows
    bool numbered = false;
@@ -956,6 +961,7 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
 {
    (void)proc_stride;
    AIJDeviceAccess acc;
+   const double time_start = MPI_Wtime();
    aij_device_access_get(*input_mat, acc);
    MPI_Comm comm = acc.comm;
    PetscMPIInt comm_size, comm_rank;
@@ -978,9 +984,7 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
 
    // The cap on the sweeps, the most ranks whose groupings are all tried in step 1 and
    // the number of (group, count) slots in a record sent back along the halo
-   // With the Kokkos debug, step 1 tries candidate groupings from 3 ranks, so the tests (at
-   // most 4 ranks) reach the code used with many ranks
-   const int max_sweeps = 20, exhaustive_max = debug_int ? 2 : 10, slots_per_record = 4;
+   const int max_sweeps = 20, exhaustive_max = 10, slots_per_record = 4;
    const int patience = 8;
    const double imb_limit = 1.05;
 
@@ -1219,7 +1223,8 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
          //  8. rebalance: groups over the limit shed their cheapest rows to lighter neighbours
          //     (again through the owners)
          //  9. send the new groups to the ghosts
-         // So a sweep has two or three Allreduces of O(groups) numbers, plus the owner exchanges.
+         // So a sweep has one Allreduce of 3G+3 numbers (and one of G when a group is offered more
+         // than its room), plus up to three owner exchanges.
          // Stop after 20 sweeps, after two sweeps in a row move nothing, or after 8 sweeps without
          // improvement.
          // ~~~~~~~~~~~~
@@ -1315,6 +1320,545 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
          // The ranks with a record for a group in turn order
          auto in_turn = [](const int n_c, const bool rev, const int i) { return rev ? n_c - 1 - i : i; };
          std::vector<PetscInt64> records, replies;
+
+         // ~~~~~~~~~~~~
+         // Flow: before the sweeps, even out the group weights, which step 1 (whole ranks) can
+         // leave far apart: the sweeps only move a boundary layer of rows each, so on big levels
+         // they cannot fix a large imbalance. Only run while a group is over the limit, for at
+         // most rp_flow_rounds rounds. Each round:
+         //  1. How much moves where: one rank solves a diffusion on the graph of groups,
+         //     L x = W - average, with each pair of neighbouring groups weighted by the entries
+         //     between them and the average taken over each connected piece of that graph (a
+         //     group with no neighbours keeps its weight). Group a sends f_ab = w_ab (x_a - x_b)
+         //     to each neighbour b with x_a > x_b; for a converged solve these add up to each
+         //     group's excess, so the flows aim every group at the average. No group sends
+         //     more than it holds (its flows are scaled down if they would).
+         //  2. Which rows move: the rows of each sending group are labelled by their distance in
+         //     layers from the boundary they send across, following entries both ways (pull: a
+         //     row's own entries; push: other rows' entries pointing at it, sent back to the
+         //     owners of ghost rows). Layers advance inside each rank, and only every
+         //     rp_flow_batch layers (and after layer 0) are the ghosts refreshed and the pushes
+         //     sent back. A row taken at layer d always has a taken neighbour of the same flow at
+         //     an earlier layer (d - 1 within a rank), so what moves stays attached to the
+         //     receiving group.
+         //  3. Each flow takes its nearest layers until it has its amount; the last layer is
+         //     shared out between the ranks in turn. The owner of the sending group adds up the
+         //     layer weights each batch (rp_owner_exchange), finds that last layer and each
+         //     rank's share, and tells the ranks; a flow stops growing once it is met, or once a
+         //     batch finds no more rows for it (then it takes all it found). Labelling stops when
+         //     no flow is still growing. A rank that never hears its flow's last layer only has
+         //     rows before it, so it takes all of them.
+         //  4. The rows move. If the heaviest group ends no lighter than before the round, the
+         //     round is undone and the flow stops.
+         // ~~~~~~~~~~~~
+         for (int round = 0; round < rp_flow_rounds; round++)
+         {
+            const PetscInt64 wmax0 = *std::max_element(W.begin(), W.end());
+            if (total > 0)
+            {
+               PetscCallAbort(comm, PetscInfo(NULL, "Device repartitioner: flow round %d starts at imbalance %.4f\n", round, \
+                        static_cast<double>(wmax0) * G / static_cast<double>(total)));
+            }
+            if (wmax0 <= limit) break;
+            const double t_round = MPI_Wtime();
+            // The partition before this round, to go back to if the round makes it worse
+            const std::vector<PetscInt64> W_before = W;
+            Kokkos::deep_copy(exec, best_d, Kokkos::subview(lab_d, std::make_pair(static_cast<size_t>(0), static_cast<size_t>(n))));
+
+            // ~~~~~~~~~~~~
+            // 1. The pairs of neighbouring groups and the entries between them, from the boundary
+            // rows: each such row's (up to 4) other groups with its entries in each, as keys
+            // (group, other group, count) sorted and summed per pair. Temporary: an int per row
+            // and the keys of the boundary rows
+            // ~~~~~~~~~~~~
+            const uint64_t m20 = (uint64_t(1) << 20) - 1;
+            intKokkosView n_other_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_n_other"), n);
+            PetscInt n_keys = 0;
+            Kokkos::parallel_reduce(Kokkos::RangePolicy<>(exec, 0, n), KOKKOS_LAMBDA(const PetscInt v, PetscInt &upd) {
+               const int lv = lab_d(v);
+               int gs[4] = {-1, -1, -1, -1}, m = 0;
+               for (PetscInt k = li[v]; k < li[v + 1] + (ni[v + 1] - ni[v]) && m < 4; k++)
+               {
+                  const int lu = k < li[v + 1] ? lab_d(lj[k]) : lab_d(n + nj[ni[v] + (k - li[v + 1])]);
+                  if (lu == lv) continue;
+                  bool seen = false;
+                  for (int i = 0; i < m; i++) seen = seen || gs[i] == lu;
+                  if (!seen) gs[m++] = lu;
+               }
+               n_other_d(v) = m;
+               upd += m;
+            }, n_keys);
+            KeyKokkosView pk_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_pk"), n_keys);
+            Kokkos::parallel_scan(Kokkos::RangePolicy<>(exec, 0, n), KOKKOS_LAMBDA(const PetscInt v, PetscInt &upd, const bool final) {
+               const int m = n_other_d(v);
+               if (final && m > 0)
+               {
+                  const int lv = lab_d(v);
+                  int gs[4] = {-1, -1, -1, -1}, cs[4] = {0, 0, 0, 0};
+                  for (PetscInt k = li[v]; k < li[v + 1] + (ni[v + 1] - ni[v]); k++)
+                  {
+                     const int lu = k < li[v + 1] ? lab_d(lj[k]) : lab_d(n + nj[ni[v] + (k - li[v + 1])]);
+                     if (lu == lv) continue;
+                     for (int i = 0; i < m; i++)
+                     {
+                        if (gs[i] == lu)
+                        {
+                           cs[i]++;
+                           break;
+                        }
+                        if (gs[i] < 0)
+                        {
+                           gs[i] = lu;
+                           cs[i] = 1;
+                           break;
+                        }
+                     }
+                  }
+                  for (int i = 0; i < m; i++)
+                  {
+                     const uint64_t c = static_cast<uint64_t>(cs[i]) < m20 ? static_cast<uint64_t>(cs[i]) : m20;
+                     pk_d(upd + i) = (static_cast<uint64_t>(lv) << 40) | (static_cast<uint64_t>(gs[i]) << 20) | c;
+                  }
+               }
+               upd += m;
+            });
+            n_other_d = intKokkosView();
+            if (n_keys > 0) Kokkos::sort(exec, pk_d);
+            // Where each pair's run of keys starts, then each run summed by one thread
+            PetscInt n_pairs = 0;
+            Kokkos::parallel_reduce(Kokkos::RangePolicy<>(exec, 0, n_keys), KOKKOS_LAMBDA(const PetscInt i, PetscInt &upd) {
+               if (i == 0 || (pk_d(i) >> 20) != (pk_d(i - 1) >> 20)) upd++;
+            }, n_pairs);
+            PetscIntKokkosView run_start_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_run_start"), n_pairs + 1);
+            Kokkos::parallel_scan(Kokkos::RangePolicy<>(exec, 0, n_keys), KOKKOS_LAMBDA(const PetscInt i, PetscInt &upd, const bool final) {
+               if (i == 0 || (pk_d(i) >> 20) != (pk_d(i - 1) >> 20))
+               {
+                  if (final) run_start_d(upd) = i;
+                  upd++;
+               }
+            });
+            Kokkos::deep_copy(exec, Kokkos::subview(run_start_d, n_pairs), n_keys);
+            Int64KokkosView pair_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_pair"), 2 * static_cast<size_t>(n_pairs));
+            Kokkos::parallel_for(Kokkos::RangePolicy<>(exec, 0, n_pairs), KOKKOS_LAMBDA(const PetscInt p) {
+               PetscInt64 sum = 0;
+               for (PetscInt i = run_start_d(p); i < run_start_d(p + 1); i++) sum += static_cast<PetscInt64>(pk_d(i) & m20);
+               pair_d(2 * p) = static_cast<PetscInt64>(pk_d(run_start_d(p)) >> 20);
+               pair_d(2 * p + 1) = sum;
+            });
+            std::vector<PetscInt64> pair_send(2 * static_cast<size_t>(n_pairs));
+            d2h_i64(pair_send.data(), pair_d, 2 * static_cast<size_t>(n_pairs));
+            pk_d = KeyKokkosView();
+            pair_d = Int64KokkosView();
+            run_start_d = PetscIntKokkosView();
+            gather_on_root(pair_send);
+
+            // The diffusion on the graph of groups, on the root
+            std::vector<PetscInt64> flows;
+            if (comm_rank == root)
+            {
+               // The graph of groups as CSR, both directions, with the pairs from all ranks summed
+               std::vector<std::vector<std::pair<int, double>>> lists(G);
+               for (size_t i = 0; i + 1 < all.size(); i += 2)
+               {
+                  const int a = static_cast<int>(static_cast<uint64_t>(all[i]) >> 20), b = static_cast<int>(all[i] & static_cast<PetscInt64>(m20));
+                  lists[a].emplace_back(b, static_cast<double>(all[i + 1]));
+                  lists[b].emplace_back(a, static_cast<double>(all[i + 1]));
+               }
+               std::vector<PetscInt64> adj_ptr(G + 1, 0);
+               std::vector<int> adj_idx;
+               std::vector<double> adj_w;
+               for (int g = 0; g < G; g++)
+               {
+                  auto &l = lists[g];
+                  std::sort(l.begin(), l.end());
+                  for (size_t i = 0; i < l.size(); i++)
+                  {
+                     if (i > 0 && l[i].first == l[i - 1].first) adj_w.back() += l[i].second;
+                     else
+                     {
+                        adj_idx.push_back(l[i].first);
+                        adj_w.push_back(l[i].second);
+                     }
+                  }
+                  adj_ptr[g + 1] = static_cast<PetscInt64>(adj_idx.size());
+                  std::vector<std::pair<int, double>>().swap(l);
+               }
+               // The connected pieces of the graph of groups, and the average of each
+               std::vector<int> comp(G, -1);
+               std::vector<double> comp_sum, comp_n;
+               std::vector<int> stack;
+               for (int g = 0; g < G; g++)
+               {
+                  if (comp[g] >= 0) continue;
+                  const int c = static_cast<int>(comp_sum.size());
+                  comp_sum.push_back(0.0);
+                  comp_n.push_back(0.0);
+                  comp[g] = c;
+                  stack.push_back(g);
+                  while (!stack.empty())
+                  {
+                     const int a = stack.back();
+                     stack.pop_back();
+                     comp_sum[c] += static_cast<double>(W[a]);
+                     comp_n[c] += 1.0;
+                     for (PetscInt64 k = adj_ptr[a]; k < adj_ptr[a + 1]; k++)
+                     {
+                        if (comp[adj_idx[k]] < 0)
+                        {
+                           comp[adj_idx[k]] = c;
+                           stack.push_back(adj_idx[k]);
+                        }
+                     }
+                  }
+               }
+               // Conjugate gradients with the diagonal as preconditioner, until no group is off by
+               // more than 0.1% of the average weight (or rp_flow_cg_its iterations; the next round
+               // does the rest)
+               const double tol = 1e-3 * static_cast<double>(total) / G;
+               std::vector<double> x(G, 0.0), r(G), z(G), pv(G), ap(G), dinv(G, 0.0);
+               for (int g = 0; g < G; g++)
+               {
+                  double d = 0.0;
+                  for (PetscInt64 k = adj_ptr[g]; k < adj_ptr[g + 1]; k++) d += adj_w[k];
+                  dinv[g] = d > 0 ? 1.0 / d : 0.0;
+                  r[g] = static_cast<double>(W[g]) - comp_sum[comp[g]] / comp_n[comp[g]];
+                  z[g] = dinv[g] * r[g];
+               }
+               pv = z;
+               double rz = 0.0;
+               for (int g = 0; g < G; g++) rz += r[g] * z[g];
+               for (int it = 0; it < rp_flow_cg_its && rz > 0; it++)
+               {
+                  double rmax = 0.0;
+                  for (int g = 0; g < G; g++) rmax = std::max(rmax, std::abs(r[g]));
+                  if (rmax <= tol) break;
+                  double pap = 0.0;
+                  for (int g = 0; g < G; g++)
+                  {
+                     double lp = 0.0;
+                     for (PetscInt64 k = adj_ptr[g]; k < adj_ptr[g + 1]; k++) lp += adj_w[k] * (pv[g] - pv[adj_idx[k]]);
+                     ap[g] = lp;
+                     pap += pv[g] * lp;
+                  }
+                  if (!(pap > 0)) break;
+                  const double alpha = rz / pap;
+                  double rzn = 0.0;
+                  for (int g = 0; g < G; g++)
+                  {
+                     x[g] += alpha * pv[g];
+                     r[g] -= alpha * ap[g];
+                     z[g] = dinv[g] * r[g];
+                     rzn += r[g] * z[g];
+                  }
+                  for (int g = 0; g < G; g++) pv[g] = z[g] + (rzn / rz) * pv[g];
+                  rz = rzn;
+               }
+               // The flows, each group's scaled down if they add up to more than it holds
+               for (int a = 0; a < G; a++)
+               {
+                  double out = 0.0;
+                  for (PetscInt64 k = adj_ptr[a]; k < adj_ptr[a + 1]; k++)
+                  {
+                     const double f = adj_w[k] * (x[a] - x[adj_idx[k]]);
+                     if (std::isfinite(f) && f > 0) out += f;
+                  }
+                  const double scale = out > static_cast<double>(W[a]) ? static_cast<double>(W[a]) / out : 1.0;
+                  for (PetscInt64 k = adj_ptr[a]; k < adj_ptr[a + 1]; k++)
+                  {
+                     const double f = scale * adj_w[k] * (x[a] - x[adj_idx[k]]);
+                     if (!std::isfinite(f) || f < 1.0) continue;
+                     flows.push_back(a);
+                     flows.push_back(adj_idx[k]);
+                     flows.push_back(llround(f));
+                  }
+               }
+            }
+            PetscInt64 n_flow = static_cast<PetscInt64>(flows.size() / 3);
+            PetscCallMPIAbort(comm, MPI_Bcast(&n_flow, 1, MPIU_INT64, root, comm));
+            flows.resize(3 * n_flow);
+            if (n_flow > 0) PetscCallMPIAbort(comm, MPI_Bcast(flows.data(), static_cast<PetscMPIInt>(3 * n_flow), MPIU_INT64, root, comm));
+            const int E = static_cast<int>(n_flow);
+            if (E == 0) break;
+            // The sort keys of rp_ordered_accept hold an edge in 20 bits; with more edges the
+            // sweeps are left to balance on their own
+            if (E >= (1 << 20))
+            {
+               PetscCallAbort(comm, PetscInfo(NULL, "Device repartitioner: flow skipped, %d edges between groups\n", E));
+               break;
+            }
+            // The edges by source group (the root made them in order of the source); the owner of
+            // an edge is the owner of its source group
+            std::vector<PetscInt64> out_ptr(G + 1, 0), e_f(E);
+            std::vector<int> e_dst(E);
+            std::vector<PetscMPIInt> owner_e(E);
+            for (int e = 0; e < E; e++)
+            {
+               const int src = static_cast<int>(flows[3 * e]);
+               e_dst[e] = static_cast<int>(flows[3 * e + 1]);
+               e_f[e] = flows[3 * e + 2];
+               owner_e[e] = owner[src];
+               out_ptr[src + 1]++;
+            }
+            for (int g = 0; g < G; g++) out_ptr[g + 1] += out_ptr[g];
+            Int64KokkosView out_ptr_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_out_ptr"), G + 1);
+            intKokkosView e_dst_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_e_dst"), E);
+            Kokkos::deep_copy(out_ptr_d, Kokkos::View<const PetscInt64 *, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(out_ptr.data(), G + 1));
+            Kokkos::deep_copy(e_dst_d, Kokkos::View<const int *, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(e_dst.data(), E));
+            PetscCallAbort(comm, PetscLogCpuToGpu((G + 1) * sizeof(PetscInt64) + E * sizeof(int)));
+
+            // ~~~~~~~~~~~~
+            // 2. and 3. The layers, in batches
+            // ~~~~~~~~~~~~
+            // dt_d: (layer, edge) of every row and ghost, -1 if not labelled; mark_d: the edge + 1
+            // pushed to a row; done_d: 1 once a flow has stopped growing; lw_d: this rank's weight
+            // labelled for each edge in each layer of the batch
+            intKokkosView dt_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_dt"), 2 * static_cast<size_t>(ntot));
+            Kokkos::deep_copy(exec, dt_d, -1);
+            intKokkosView mark_d("rp_mark", ntot), done_d("rp_done", E);
+            Int64KokkosView lw_d("rp_lw", static_cast<size_t>(E) * rp_flow_batch);
+            // What this rank knows of each flow: its last layer (-1 if not heard), its share of
+            // that layer, and whether it has stopped growing. On the owner, the weight labelled so
+            // far and whether the flow is open
+            std::vector<PetscInt64> thr(E, -1), allow(E, 0), cum(E, 0);
+            std::vector<int> done(E, 0), open(E, 0);
+            for (int e = 0; e < E; e++) open[e] = owner_e[e] == comm_rank;
+            auto reduce_marks = [&]() {
+               PetscCallAbort(comm, sf_sync_before_begin_kokkos());
+               PetscCallAbort(comm, PetscSFReduceWithMemTypeBegin(sf, MPI_INT, PETSC_MEMTYPE_KOKKOS, mark_d.data() + n, \
+                        PETSC_MEMTYPE_KOKKOS, mark_d.data(), MPI_MAX));
+               PetscCallAbort(comm, PetscSFReduceEnd(sf, MPI_INT, mark_d.data() + n, mark_d.data(), MPI_MAX));
+               PetscCallAbort(comm, sf_sync_after_end_kokkos());
+               Kokkos::deep_copy(exec, Kokkos::subview(mark_d, std::make_pair(static_cast<size_t>(n), static_cast<size_t>(ntot))), 0);
+            };
+            // The end of a batch of `in_batch` layers starting at layer `first`: the layer weights
+            // go to the owners, which find each flow's last layer and each rank's share. Returns
+            // whether any flow is still growing (the same on every rank)
+            int in_batch = 0, first = 0;
+            auto batch_done = [&]() {
+               const size_t m = static_cast<size_t>(E) * in_batch;
+               std::vector<PetscInt64> lw(m);
+               d2h_i64(lw.data(), lw_d, m);
+               Kokkos::deep_copy(exec, lw_d, 0);
+               records.clear();
+               for (int e = 0; e < E; e++)
+               {
+                  bool any = false;
+                  for (int j = 0; j < in_batch && !any; j++) any = lw[static_cast<size_t>(j) * E + e] != 0;
+                  if (!any) continue;
+                  records.push_back(e);
+                  for (int j = 0; j < rp_flow_batch; j++) records.push_back(j < in_batch ? lw[static_cast<size_t>(j) * E + e] : 0);
+               }
+               std::vector<int> heard(E, 0);
+               rp_owner_exchange(comm, owner_e, rp_flow_batch, 3, records, replies, \
+                        [&](const int e, const int n_c, const PetscMPIInt *, const PetscInt64 *const *h, PetscInt64 *const *out) {
+                  heard[e] = 1;
+                  for (int i = 0; i < n_c; i++)
+                  {
+                     out[i][0] = thr[e];
+                     out[i][1] = 0;
+                     out[i][2] = 1;
+                  }
+                  if (!open[e]) return;
+                  for (int j = 0; j < in_batch; j++)
+                  {
+                     PetscInt64 tot = 0;
+                     for (int i = 0; i < n_c; i++) tot += h[i][j];
+                     if (cum[e] + tot >= e_f[e])
+                     {
+                        // This is the last layer: the ranks share what is still needed in turn
+                        thr[e] = first + j;
+                        PetscInt64 ahead = 0;
+                        const PetscInt64 rem = e_f[e] - cum[e];
+                        for (int t = 0; t < n_c; t++)
+                        {
+                           const int i = in_turn(n_c, round % 2 == 1, t);
+                           out[i][0] = thr[e];
+                           out[i][1] = std::max<PetscInt64>(rem - ahead, 0);
+                           ahead += h[i][j];
+                        }
+                        open[e] = 0;
+                        return;
+                     }
+                     cum[e] += tot;
+                  }
+                  for (int i = 0; i < n_c; i++) out[i][2] = 0;
+               });
+               // An open flow that found no rows in this batch cannot grow: it takes all it found
+               for (int e = 0; e < E; e++)
+               {
+                  if (open[e] && !heard[e]) open[e] = 0;
+               }
+               for (size_t i = 0; i < replies.size() / 3; i++)
+               {
+                  const int e = static_cast<int>(records[i * (1 + rp_flow_batch)]);
+                  if (replies[3 * i] >= 0)
+                  {
+                     thr[e] = replies[3 * i];
+                     allow[e] = replies[3 * i + 1];
+                  }
+                  done[e] = static_cast<int>(replies[3 * i + 2]);
+               }
+               Kokkos::deep_copy(done_d, Kokkos::View<const int *, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(done.data(), E));
+               PetscCallAbort(comm, PetscLogCpuToGpu(E * sizeof(int)));
+               int open_loc = 0, open_glob = 0;
+               for (int e = 0; e < E; e++) open_loc += open[e];
+               PetscCallMPIAbort(comm, MPI_Allreduce(&open_loc, &open_glob, 1, MPI_INT, MPI_SUM, comm));
+               first += in_batch;
+               in_batch = 0;
+               return open_glob > 0;
+            };
+
+            // Layer 0, push: each row marks its neighbours in other groups that send to its group
+            // (the highest edge wins, as with pull below)
+            Kokkos::parallel_for(Kokkos::RangePolicy<>(exec, 0, n), KOKKOS_LAMBDA(const PetscInt u) {
+               const int lu = lab_d(u);
+               for (PetscInt k = li[u]; k < li[u + 1] + (ni[u + 1] - ni[u]); k++)
+               {
+                  const PetscInt v = k < li[u + 1] ? lj[k] : n + nj[ni[u] + (k - li[u + 1])];
+                  const int a = lab_d(v);
+                  if (v == u || a == lu) continue;
+                  for (PetscInt64 e = out_ptr_d(a); e < out_ptr_d(a + 1); e++)
+                  {
+                     if (e_dst_d(e) == lu) Kokkos::atomic_max(&mark_d(v), static_cast<int>(e) + 1);
+                  }
+               }
+            });
+            reduce_marks();
+            // Layer 0, pull, and set
+            Kokkos::parallel_for(Kokkos::RangePolicy<>(exec, 0, n), KOKKOS_LAMBDA(const PetscInt v) {
+               const int a = lab_d(v);
+               const PetscInt64 e0 = out_ptr_d(a), e1 = out_ptr_d(a + 1);
+               if (e0 == e1) return;
+               int best_e = mark_d(v) - 1;
+               for (PetscInt k = li[v]; k < li[v + 1] + (ni[v + 1] - ni[v]); k++)
+               {
+                  const int lu = k < li[v + 1] ? lab_d(lj[k]) : lab_d(n + nj[ni[v] + (k - li[v + 1])]);
+                  if (lu == a) continue;
+                  for (PetscInt64 e = e0; e < e1; e++)
+                  {
+                     if (e_dst_d(e) == lu && static_cast<int>(e) > best_e) best_e = static_cast<int>(e);
+                  }
+               }
+               if (best_e < 0) return;
+               dt_d(2 * v) = 0;
+               dt_d(2 * v + 1) = best_e;
+               Kokkos::atomic_add(&lw_d(best_e), static_cast<PetscInt64>((li[v + 1] - li[v]) + (ni[v + 1] - ni[v])));
+            });
+            Kokkos::deep_copy(exec, Kokkos::subview(mark_d, std::make_pair(static_cast<size_t>(0), static_cast<size_t>(n))), 0);
+            in_batch = 1;
+            bool growing = batch_done();
+
+            // More layers inward, while a flow is still growing. At the first layer of a batch the
+            // ghosts have just been refreshed, so a row may follow a ghost labelled at any layer
+            // of the batch before; inside a batch only rows of the layer before are followed
+            int L = 0;
+            while (growing && L < rp_flow_max_layers)
+            {
+               const bool comm_now = in_batch == 0;
+               if (comm_now) halo_forward(pair_type, dt_d.data(), 2);
+               L++;
+               const int prev = L - 1, cur = L;
+               const size_t slot = static_cast<size_t>(in_batch) * E;
+               // Push from the last layer to unlabelled rows of the same group
+               Kokkos::parallel_for(Kokkos::RangePolicy<>(exec, 0, n), KOKKOS_LAMBDA(const PetscInt u) {
+                  if (dt_d(2 * u) != prev) return;
+                  const int lu = lab_d(u), e = dt_d(2 * u + 1);
+                  if (done_d(e)) return;
+                  for (PetscInt k = li[u]; k < li[u + 1] + (ni[u + 1] - ni[u]); k++)
+                  {
+                     const PetscInt v = k < li[u + 1] ? lj[k] : n + nj[ni[u] + (k - li[u + 1])];
+                     if (v == u || lab_d(v) != lu || dt_d(2 * v) >= 0) continue;
+                     Kokkos::atomic_max(&mark_d(v), e + 1);
+                  }
+               });
+               if (comm_now) reduce_marks();
+               // Pull, and set. Reading dt_d of rows other threads are labelling is safe: a row
+               // being labelled has neither -1 nor prev once it changes, and is not followed
+               Kokkos::parallel_for(Kokkos::RangePolicy<>(exec, 0, n), KOKKOS_LAMBDA(const PetscInt v) {
+                  if (dt_d(2 * v) >= 0) return;
+                  const int a = lab_d(v);
+                  if (out_ptr_d(a) == out_ptr_d(a + 1)) return;
+                  int e = mark_d(v) - 1;
+                  for (PetscInt k = li[v]; k < li[v + 1] + (ni[v + 1] - ni[v]); k++)
+                  {
+                     const PetscInt u = k < li[v + 1] ? lj[k] : n + nj[ni[v] + (k - li[v + 1])];
+                     if (u == v || lab_d(u) != a) continue;
+                     const int du = dt_d(2 * u);
+                     const bool from = u >= n && comm_now ? (du >= 0 && du < cur) : du == prev;
+                     if (!from || du < 0 || done_d(dt_d(2 * u + 1))) continue;
+                     if (dt_d(2 * u + 1) > e) e = dt_d(2 * u + 1);
+                  }
+                  if (e < 0) return;
+                  dt_d(2 * v) = cur;
+                  dt_d(2 * v + 1) = e;
+                  Kokkos::atomic_add(&lw_d(slot + e), static_cast<PetscInt64>((li[v + 1] - li[v]) + (ni[v + 1] - ni[v])));
+               });
+               Kokkos::deep_copy(exec, Kokkos::subview(mark_d, std::make_pair(static_cast<size_t>(0), static_cast<size_t>(n))), 0);
+               in_batch++;
+               if (in_batch == rp_flow_batch) growing = batch_done();
+            }
+            if (in_batch > 0) batch_done();
+            const int n_layers = L + 1;
+
+            // ~~~~~~~~~~~~
+            // 4. Move: each row labelled before its flow's last layer, and its rank's share of that
+            // layer (a flow whose last layer this rank never heard takes all it labelled)
+            // ~~~~~~~~~~~~
+            for (int e = 0; e < E; e++)
+            {
+               if (thr[e] < 0) thr[e] = std::numeric_limits<int>::max();
+            }
+            Int64KokkosView thr_e_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_thr_e"), E);
+            Int64KokkosView allow_e_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_allow_e"), E);
+            Kokkos::deep_copy(thr_e_d, Kokkos::View<const PetscInt64 *, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(thr.data(), E));
+            Kokkos::deep_copy(allow_e_d, Kokkos::View<const PetscInt64 *, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(allow.data(), E));
+            PetscCallAbort(comm, PetscLogCpuToGpu(2 * E * sizeof(PetscInt64)));
+            PetscInt64 marginal = 0;
+            Kokkos::parallel_reduce(Kokkos::RangePolicy<>(exec, 0, n), KOKKOS_LAMBDA(const PetscInt v, PetscInt64 &upd) {
+               st_d(v) = RP_FREE;
+               const int d = dt_d(2 * v);
+               if (d < 0) return;
+               const PetscInt64 t = thr_e_d(dt_d(2 * v + 1));
+               if (d < t) st_d(v) = RP_RB_TAKEN;
+               else if (d == t)
+               {
+                  st_d(v) = RP_RB_MARGINAL;
+                  upd++;
+               }
+            }, marginal);
+            RpOrderScratch fscratch;
+            fscratch.gbase = Int64KokkosView("rp_fgbase", E);
+            rp_ordered_accept(n, static_cast<PetscInt>(marginal), KOKKOS_LAMBDA(const PetscInt v) {
+               if (st_d(v) != RP_RB_MARGINAL) return RP_NOKEY;
+               return rp_key(dt_d(2 * v + 1), 0, v);
+            }, false, allow_e_d, st_d, RP_FREE, li, ni, fscratch);
+            rp_rows_scratch_sum(n, red_d, KOKKOS_LAMBDA(const PetscInt v, const RpAdder &add) {
+               if (st_d(v) != RP_RB_TAKEN && st_d(v) != RP_RB_MARGINAL) return;
+               const int b = e_dst_d(dt_d(2 * v + 1));
+               const PetscInt64 w = (li[v + 1] - li[v]) + (ni[v + 1] - ni[v]);
+               add(b, w);
+               add(lab_d(v), -w);
+               lab_d(v) = b;
+               st_d(v) = RP_FREE;
+            });
+            d2h_i64(dw_loc.data(), red_d, G);
+            PetscCallMPIAbort(comm, MPI_Allreduce(dw_loc.data(), dw_glob.data(), G, MPIU_INT64, MPI_SUM, comm));
+            for (int g = 0; g < G; g++) W[g] += dw_glob[g];
+            Kokkos::deep_copy(exec, red_d, 0);
+
+            // A round that leaves the heaviest group no lighter is undone, and the flow stops
+            const PetscInt64 wmax1 = *std::max_element(W.begin(), W.end());
+            const bool worse = wmax1 >= wmax0;
+            if (worse)
+            {
+               Kokkos::deep_copy(exec, Kokkos::subview(lab_d, std::make_pair(static_cast<size_t>(0), static_cast<size_t>(n))), best_d);
+               W = W_before;
+            }
+            halo_forward(MPI_INT, lab_d.data(), 1);
+            PetscCallAbort(comm, PetscInfo(NULL, "Device repartitioner: flow round %d edges %d layers %d time %.4f%s\n", round, E, n_layers, \
+                     MPI_Wtime() - t_round, worse ? " (undone, no better)" : ""));
+            if (worse) break;
+         }
 
          int sweep = 0, since = 0, quiet = 0;
          bool evaluated = false;
@@ -1504,7 +2048,7 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
                      add(G + dv, w);
                      add(2 * G + lab_d(v), w);
                   }
-               }, debug_int != 0);
+               });
             }
 
             // ~~~~~~~~~~~~
@@ -1689,7 +2233,7 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
                {
                   st_d(v) = RP_FREE;
                }
-            }, debug_int != 0);
+            });
 
             // The weights after those moves. If every group had room for all it was offered
             // they follow from the offers; otherwise they need a second reduction
@@ -1895,7 +2439,7 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
                   add(i_moved, PetscInt64(1));
                   lab_d(v) = dv;
                   st_d(v) = RP_LOCKED;
-               }, debug_int != 0);
+               });
             }
 
             // The new groups go to the ghosts
@@ -1963,7 +2507,7 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
             rp_rows_scratch_sum(n, overlap_d, KOKKOS_LAMBDA(const PetscInt v, const RpAdder &add) {
                const PetscInt64 w = (li[v + 1] - li[v]) + (ni[v + 1] - ni[v]);
                add(lab_d(v), w);
-            }, debug_int != 0);
+            });
             d2h_i64(overlap.data(), overlap_d, G);
          }
          for (int g = 0; g < G; g++)
@@ -2037,7 +2581,6 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
       targets->n = n;
       targets->newproc_d = newproc_d;
       targets->identity = identity;
-      targets->debug = debug_int != 0;
       *targets_handle = targets;
    }
    else
@@ -2045,6 +2588,7 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
       // The index set that migrates the matrix, as the ParMETIS path makes it
       rp_index_from_targets(comm, n, newproc_d, index);
    }
+   PetscCallAbort(comm, PetscInfo(NULL, "Device repartitioner: partitioning took %.4f s\n", MPI_Wtime() - time_start));
 }
 
 //------------------------------------------------------------------------------------------------------------------------
@@ -2214,7 +2758,7 @@ void rp_stream_send_layout(RpStream &st, const PetscInt self_s)
 // Places each source's units in the receive buffer the same way, and makes the PetscSF whose
 // leaves are the chunks we receive, each pointing at the chunk it comes from (src_chunk0: the
 // first chunk of our part of each source's send buffer). Collective
-void rp_stream_recv_sf(RpStream &st, MPI_Comm comm, const PetscInt64 max_message_bytes, const std::vector<PetscMPIInt> &src_rank, const PetscInt self_q, \
+void rp_stream_recv_sf(RpStream &st, MPI_Comm comm, const std::vector<PetscMPIInt> &src_rank, const PetscInt self_q, \
          const std::vector<PetscInt64> &src_chunk0)
 {
    const PetscInt n_src = static_cast<PetscInt>(src_rank.size());
@@ -2233,7 +2777,7 @@ void rp_stream_recv_sf(RpStream &st, MPI_Comm comm, const PetscInt64 max_message
    }
    // The rounds: every rank does the same number, set by the largest message anywhere
    const PetscInt64 unit_bytes = std::max<PetscInt64>(sizeof(PetscInt), sizeof(PetscScalar));
-   const PetscInt64 chunks_per_round = std::max<PetscInt64>(1, max_message_bytes / (st.chunk * unit_bytes));
+   const PetscInt64 chunks_per_round = std::max<PetscInt64>(1, rp_max_message_bytes / (st.chunk * unit_bytes));
    PetscInt64 most_chunks = 0, most_chunks_glob = 0;
    for (PetscInt q = 0; q < n_src; q++)
    {
@@ -2571,6 +3115,7 @@ PETSC_INTERN void repartition_migrate_kokkos(void **targets_handle, Mat *A, cons
    }
    // Only shown with -info (the tests check the device path was taken)
    PetscCallAbort(comm, PetscInfo(NULL, "Device migration of %d agglomerated matrices\n", nm));
+   const double time_start = MPI_Wtime();
 
    // ~~~~~~~~~~~~
    // Step 1: the new numbering
@@ -2722,9 +3267,7 @@ PETSC_INTERN void repartition_migrate_kokkos(void **targets_handle, Mat *A, cons
       {
          if (q != self_q && src_chunk0[0][q] < 0) SETERRABORT(comm, PETSC_ERR_PLIB, "Device migration: a source rank sent no entry counts");
       }
-      // With the Kokkos debug small messages, so the tests send in several rounds
-      const PetscInt64 max_message_bytes = T.debug ? 4096 : rp_max_message_bytes;
-      for (int i = 0; i < n_streams; i++) rp_stream_recv_sf(streams[i], comm, max_message_bytes, T.src_rank, self_q, src_chunk0[i]);
+      for (int i = 0; i < n_streams; i++) rp_stream_recv_sf(streams[i], comm, T.src_rank, self_q, src_chunk0[i]);
    }
 
    // The small arrays the kernels need, in one copy to the device. "Pack" bases are per
@@ -3014,6 +3557,7 @@ PETSC_INTERN void repartition_migrate_kokkos(void **targets_handle, Mat *A, cons
 
       raw_shell_create_kokkos(raw, mv.mat);
    }
+   PetscCallAbort(comm, PetscInfo(NULL, "Device migration: took %.4f s\n", MPI_Wtime() - time_start));
 }
 
 #else
