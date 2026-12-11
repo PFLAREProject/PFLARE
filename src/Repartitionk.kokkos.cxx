@@ -1542,9 +1542,10 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
             intKokkosView mark_d("rp_mark", ntot), done_d("rp_done", E);
             Int64KokkosView lw_d("rp_lw", static_cast<size_t>(E) * rp_flow_batch);
             // What this rank knows of each flow: its last layer (-1 if not heard), its share of
-            // that layer, and whether it has stopped growing. On the owner, the weight labelled so
-            // far and whether the flow is open
-            std::vector<PetscInt64> thr(E, -1), allow(E, 0), cum(E, 0);
+            // that layer, and whether it has stopped growing. On the owner (kept apart, as the
+            // owner usually also labels rows for its flows): the last layer once found, the
+            // weight labelled so far and whether the flow is open
+            std::vector<PetscInt64> thr(E, -1), allow(E, 0), own_thr(E, -1), cum(E, 0);
             std::vector<int> done(E, 0), open(E, 0);
             for (int e = 0; e < E; e++) open[e] = owner_e[e] == comm_rank;
             auto reduce_marks = [&]() {
@@ -1579,7 +1580,7 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
                   heard[e] = 1;
                   for (int i = 0; i < n_c; i++)
                   {
-                     out[i][0] = thr[e];
+                     out[i][0] = own_thr[e];
                      out[i][1] = 0;
                      out[i][2] = 1;
                   }
@@ -1591,13 +1592,13 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
                      if (cum[e] + tot >= e_f[e])
                      {
                         // This is the last layer: the ranks share what is still needed in turn
-                        thr[e] = first + j;
+                        own_thr[e] = first + j;
                         PetscInt64 ahead = 0;
                         const PetscInt64 rem = e_f[e] - cum[e];
                         for (int t = 0; t < n_c; t++)
                         {
                            const int i = in_turn(n_c, round % 2 == 1, t);
-                           out[i][0] = thr[e];
+                           out[i][0] = own_thr[e];
                            out[i][1] = std::max<PetscInt64>(rem - ahead, 0);
                            ahead += h[i][j];
                         }
@@ -1616,7 +1617,9 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
                for (size_t i = 0; i < replies.size() / 3; i++)
                {
                   const int e = static_cast<int>(records[i * (1 + rp_flow_batch)]);
-                  if (replies[3 * i] >= 0)
+                  // A share, once heard, is kept: a later reply for a closed flow (to rows this
+                  // rank labelled after it closed, which are past its last layer) carries no share
+                  if (replies[3 * i] >= 0 && thr[e] < 0)
                   {
                      thr[e] = replies[3 * i];
                      allow[e] = replies[3 * i + 1];
@@ -1703,7 +1706,10 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
                   if (dt_d(2 * v) >= 0) return;
                   const int a = lab_d(v);
                   if (out_ptr_d(a) == out_ptr_d(a + 1)) return;
+                  // A mark pushed before its flow stopped growing can arrive after (at the next
+                  // batch): it no longer counts
                   int e = mark_d(v) - 1;
+                  if (e >= 0 && done_d(e)) e = -1;
                   for (PetscInt k = li[v]; k < li[v + 1] + (ni[v + 1] - ni[v]); k++)
                   {
                      const PetscInt u = k < li[v + 1] ? lj[k] : n + nj[ni[v] + (k - li[v + 1])];
