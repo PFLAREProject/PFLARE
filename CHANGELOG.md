@@ -25,7 +25,8 @@ for earlier changes please see the git history.
 - `-ksp_view` now shows how many roots a Newton basis GMRES polynomial applies
 - New `-pc_air_processor_agglom_type device`: a Kokkos partitioner for the processor
   agglomeration that runs on the device and reads the coarse matrix where it is, in place
-  of ParMETIS on the host. ParMETIS stays the default
+  of ParMETIS on the host. The matrices PCAIR keeps as device data are then also moved to
+  their new ranks on the device. ParMETIS stays the default
 - `PCAIRSetSmoothType` no longer rebuilds the hierarchy when it already holds what the
   new smooth type needs, so a hierarchy built with `fc` can switch to `f` and back
   between solves (e.g., alternating with diagonal updates)

@@ -89,6 +89,8 @@ struct AIJDeviceAccess {
    // garray on the host (as MatMPIAIJGetSeqAIJ's colmap) and the halo SF (as MatGetMultPetscSF)
    const PetscInt *colmap = nullptr;
    PetscSF sf = NULL;
+   // garray on the device, for raw shells only (nullptr otherwise)
+   const PetscInt *colmap_d = nullptr;
    // The blocks when the input is a PETSc matrix (for the restores)
    Mat mat_local = NULL, mat_nonlocal = NULL;
 };
@@ -102,6 +104,13 @@ PETSC_VISIBILITY_INTERNAL void raw_shell_create_kokkos(const RawAIJKokkos &raw, 
 // The global column and value of each row's entry in a one point shell prolongator
 // (Grid_Transferk), false if P isn't one
 PETSC_VISIBILITY_INTERNAL bool one_point_shell_targets_kokkos(Mat P, const PetscInt sentinel, PetscIntKokkosView &target_global_d, PetscScalarKokkosView &weight_d);
+
+// The sorted distinct values of vals_d as a new view; vals_d is sorted in place (PETSc_Helperk)
+PETSC_VISIBILITY_INTERNAL void sorted_unique_kokkos(PetscIntKokkosView vals_d, PetscIntKokkosView &unique_d);
+// The new global number of every local row of a repartitioned matrix on the device, and the new
+// local size and first global row of this rank, from the targets handle of the device
+// partitioner (Repartitionk). Collective the first time it is called for a handle
+PETSC_VISIBILITY_INTERNAL void repartition_numbering_kokkos(void *targets_handle, PetscIntKokkosView &newnum_d, PetscInt &new_local, PetscInt &new_start);
 
 extern intKokkosView cf_markers_local_d;
 extern PetscScalarKokkosView diag_dom_ratio_local_d;

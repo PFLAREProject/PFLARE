@@ -36,10 +36,12 @@ module air_mg_setup
    use gmres_poly_apply, only: &
          petsc_matvec_right_scale_poly_newton_residual_mf, &
          petsc_matvec_poly_newton_residual_mf
-   use repartition, only: calculate_repartition, compute_mat_ratio_local_nonlocal_nnzs, repartition_on_device
+   use repartition, only: calculate_repartition, compute_mat_ratio_local_nonlocal_nnzs, repartition_on_device, &
+         repartition_targets_index, repartition_targets_free, repartition_migrate, one_point_shell_repartition, &
+         repartition_debug_type, repartition_debug_start, repartition_debug_finish
    use petsc_helper, only: get_nnzs_petsc_sparse, MatCreateSubMatrixWrapper, assemble_one_point_shell, &
          is_one_point_shell, mat_fine_block_diagonal_only, mat_create_vec_device, vec_create_sized_device, &
-         MatGetTypeEffective, raw_shell_assemble, is_raw_shell, mat_shell_set_device_vecs
+         MatGetTypeEffective, raw_shell_assemble, is_raw_shell, mat_shell_set_device_vecs, kokkos_debug
 
 #include "petsc/finclude/petscksp.h"
 
@@ -89,6 +91,9 @@ module air_mg_setup
       VecType :: vec_type
       logical :: auto_truncated, aff_diag, check_diag_only, truncate_without_test, truncated_here
       logical :: test_on_raw_shell
+      logical :: device_partition, coarse_on_device, r_on_device, p_on_device
+      integer(c_long_long) :: repart_targets
+      type(repartition_debug_type) :: repart_debug
       logical :: aff_diag_direct, aff_diag_checked
       PetscRandom :: rctx
       MatType:: mat_type, mat_type_aff, mat_type_inv_aff, mat_type_coarse
@@ -826,13 +831,13 @@ module air_mg_setup
                ! Start the process agglomeration 
                if (trigger_proc_agglom) then
 
-                  ! Repartitioning needs real matrices, except that the device partitioner
-                  ! reads the coarse matrix where it is, so that is only assembled afterwards
-                  if (.NOT. repartition_on_device(air_data%coarse_matrix(our_level_coarse), &
-                           air_data%options%processor_agglom_type)) then
+                  ! ParMETIS needs a real matrix. The device partitioner reads the coarse matrix
+                  ! where it is
+                  device_partition = repartition_on_device(air_data%coarse_matrix(our_level_coarse), &
+                           air_data%options%processor_agglom_type)
+                  if (.NOT. device_partition) then
                      call raw_shell_assemble(air_data%coarse_matrix(our_level_coarse))
                   end if
-                  call raw_shell_assemble(air_data%restrictors(our_level))
 
                   call timer_start(TIMER_ID_AIR_PROC_AGGLOM)
                   ! air_data%options%processor_agglom_factor tells us how much we're reducing the number 
@@ -868,48 +873,102 @@ module air_mg_setup
 
                   ! Calculate the IS with the repartitioning if we haven't already
                   ! This is expensive as it calls the graph partitioner (e.g., parmetis)
+                  ! The device partitioner can leave the target rank of every row on the device
+                  ! (repart_targets) rather than making the IS, so the matrices that are device
+                  ! data can be moved without the host. We don't ask for that when the IS is
+                  ! stored for reuse
+                  repart_targets = 0
                   temp_is = air_data%reuse(our_level)%reuse_is(IS_REPARTITION)
                   if (PetscObjectIsNull(temp_is)) then
 
-                     call calculate_repartition(air_data%coarse_matrix(our_level_coarse), &
-                                 proc_stride, no_active_cores, .FALSE., &
-                                 air_data%options%processor_agglom_type, &
-                                 air_data%reuse(our_level)%reuse_is(IS_REPARTITION))
+                     if (device_partition .AND. .NOT. air_data%options%reuse_sparsity) then
+                        call calculate_repartition(air_data%coarse_matrix(our_level_coarse), &
+                                    proc_stride, no_active_cores, .FALSE., &
+                                    air_data%options%processor_agglom_type, &
+                                    air_data%reuse(our_level)%reuse_is(IS_REPARTITION), repart_targets)
+                     else
+                        call calculate_repartition(air_data%coarse_matrix(our_level_coarse), &
+                                    proc_stride, no_active_cores, .FALSE., &
+                                    air_data%options%processor_agglom_type, &
+                                    air_data%reuse(our_level)%reuse_is(IS_REPARTITION))
+                     end if
                   end if
-                  ! Moving the matrix needs a real matrix
-                  call raw_shell_assemble(air_data%coarse_matrix(our_level_coarse))
+
+                  ! ~~~~~~~~~~~~~~~~~~
+                  ! Which matrices move on the device, straight to raw shells or a matrix-free one
+                  ! point prolongator on the new layout (repartition_migrate and
+                  ! one_point_shell_repartition): the coarse matrix and the restrictor if they
+                  ! are raw shells, the prolongator if it is a matrix-free one point prolongator
+                  ! Anything else is made a real matrix and moved on the host with
+                  ! MatCreateSubMatrix, which needs the IS
+                  ! ~~~~~~~~~~~~~~~~~~
+                  coarse_on_device = repart_targets /= 0 .AND. &
+                           is_raw_shell(air_data%coarse_matrix(our_level_coarse))
+                  r_on_device = repart_targets /= 0 .AND. .NOT. air_data%options%symmetric .AND. &
+                           is_raw_shell(air_data%restrictors(our_level))
+                  p_on_device = repart_targets /= 0 .AND. &
+                           is_one_point_shell(air_data%prolongators(our_level))
+                  ! The IS is needed by anything moved on the host (the coarse matrix, the
+                  ! prolongator, the restrictor), by the near-nullspace scatter below and by
+                  ! the debug comparisons, which also move everything on the host
+                  if (repart_targets /= 0 .AND. (kokkos_debug() .OR. .NOT. coarse_on_device .OR. &
+                           .NOT. p_on_device .OR. &
+                           (.NOT. r_on_device .AND. .NOT. air_data%options%symmetric) .OR. &
+                           air_data%options%constrain_z .OR. air_data%options%constrain_w)) then
+                     call repartition_targets_index(repart_targets, &
+                              air_data%reuse(our_level)%reuse_is(IS_REPARTITION))
+                  end if
+                  if (.NOT. coarse_on_device) call raw_shell_assemble(air_data%coarse_matrix(our_level_coarse))
+                  if (.NOT. r_on_device) call raw_shell_assemble(air_data%restrictors(our_level))
 
                   if (air_data%options%print_stats_timings .AND. comm_rank == 0) then
                      print *, "Doing processor agglomeration onto no cores:", no_active_cores
+                     if (coarse_on_device) print *, "Moving the agglomerated coarse matrix on the device"
+                  end if
+
+                  ! With the Kokkos debug the coarse matrix and the restrictor are real matrices
+                  ! and are moved on the host; they are also moved on the device, to compare
+                  call repartition_debug_start(repart_targets, air_data%coarse_matrix(our_level_coarse), &
+                           air_data%restrictors(our_level), air_data%options%symmetric, &
+                           coarse_on_device .OR. r_on_device, repart_debug)
+
+                  ! ~~~~~~~~~~~~~~~~~~
+                  ! Repartition the coarse matrix and the restrictor on the device
+                  ! ~~~~~~~~~~~~~~~~~~
+                  if (coarse_on_device .OR. r_on_device) then
+                     call repartition_migrate(repart_targets, air_data%coarse_matrix(our_level_coarse), &
+                              coarse_on_device, air_data%restrictors(our_level), r_on_device, .TRUE.)
                   end if
 
                   ! ~~~~~~~~~~~~~~~~~~
                   ! Repartition the coarse matrix
                   ! ~~~~~~~~~~~~~~~~~~
-                  temp_mat = air_data%reuse(our_level)%reuse_mat(MAT_COARSE_REPARTITIONED)
-                  if (.NOT. PetscObjectIsNull(temp_mat)) then
+                  if (.NOT. coarse_on_device) then
+                     temp_mat = air_data%reuse(our_level)%reuse_mat(MAT_COARSE_REPARTITIONED)
+                     if (.NOT. PetscObjectIsNull(temp_mat)) then
 
-                     call MatCreateSubMatrix(air_data%coarse_matrix(our_level_coarse), &
-                                 air_data%reuse(our_level)%reuse_is(IS_REPARTITION), &
-                                 air_data%reuse(our_level)%reuse_is(IS_REPARTITION), &
-                                 MAT_REUSE_MATRIX, &
-                                 air_data%reuse(our_level)%reuse_mat(MAT_COARSE_REPARTITIONED), ierr)                     
-                  else
-                     call MatCreateSubMatrix(air_data%coarse_matrix(our_level_coarse), &
-                                 air_data%reuse(our_level)%reuse_is(IS_REPARTITION), &
-                                 air_data%reuse(our_level)%reuse_is(IS_REPARTITION), &
-                                 MAT_INITIAL_MATRIX, &
-                                 air_data%reuse(our_level)%reuse_mat(MAT_COARSE_REPARTITIONED), ierr)
-                  end if
+                        call MatCreateSubMatrix(air_data%coarse_matrix(our_level_coarse), &
+                                    air_data%reuse(our_level)%reuse_is(IS_REPARTITION), &
+                                    air_data%reuse(our_level)%reuse_is(IS_REPARTITION), &
+                                    MAT_REUSE_MATRIX, &
+                                    air_data%reuse(our_level)%reuse_mat(MAT_COARSE_REPARTITIONED), ierr)                     
+                     else
+                        call MatCreateSubMatrix(air_data%coarse_matrix(our_level_coarse), &
+                                    air_data%reuse(our_level)%reuse_is(IS_REPARTITION), &
+                                    air_data%reuse(our_level)%reuse_is(IS_REPARTITION), &
+                                    MAT_INITIAL_MATRIX, &
+                                    air_data%reuse(our_level)%reuse_mat(MAT_COARSE_REPARTITIONED), ierr)
+                     end if
 
-                  call MatDestroy(air_data%coarse_matrix(our_level_coarse), ierr)
-                  call MatDuplicate(air_data%reuse(our_level)%reuse_mat(MAT_COARSE_REPARTITIONED), &
-                           MAT_COPY_VALUES, air_data%coarse_matrix(our_level_coarse), ierr)
+                     call MatDestroy(air_data%coarse_matrix(our_level_coarse), ierr)
+                     call MatDuplicate(air_data%reuse(our_level)%reuse_mat(MAT_COARSE_REPARTITIONED), &
+                              MAT_COPY_VALUES, air_data%coarse_matrix(our_level_coarse), ierr)
 
-                  ! Delete temporary if not reusing
-                  if (.NOT. air_data%options%reuse_sparsity .OR. &
-                      .NOT. REUSE_MAT_ACTIVE(MAT_COARSE_REPARTITIONED, air_data%options%reuse_amount)) then
-                     call MatDestroy(air_data%reuse(our_level)%reuse_mat(MAT_COARSE_REPARTITIONED), ierr)
+                     ! Delete temporary if not reusing
+                     if (.NOT. air_data%options%reuse_sparsity .OR. &
+                         .NOT. REUSE_MAT_ACTIVE(MAT_COARSE_REPARTITIONED, air_data%options%reuse_amount)) then
+                        call MatDestroy(air_data%reuse(our_level)%reuse_mat(MAT_COARSE_REPARTITIONED), ierr)
+                     end if
                   end if
 
                   ! Create an IS to represent the row indices of the prolongator 
@@ -923,49 +982,58 @@ module air_mg_setup
                   ! ~~~~~~~~~~~~~~~~~~
                   ! Repartition the prolongator matrix
                   ! ~~~~~~~~~~~~~~~~~~
-                  ! A matrix-free one point prolongator has to be assembled to be repartitioned
-                  if (is_one_point_shell(air_data%prolongators(our_level))) then
-                     call assemble_one_point_shell(air_data%prolongators(our_level), temp_mat)
-                     call MatDestroy(air_data%prolongators(our_level), ierr)
-                     air_data%prolongators(our_level) = temp_mat
-                  end if
-                  temp_mat = air_data%reuse(our_level)%reuse_mat(MAT_P_REPARTITIONED)
-                  if (.NOT. PetscObjectIsNull(temp_mat)) then
+                  ! A matrix-free one point prolongator only needs its columns renumbered, which
+                  ! happens on the device and leaves it matrix-free
+                  if (p_on_device) then
 
-                     ! If we've got a one point classical prolongator then we just use the existing repartitioned
-                     ! one so we don't need to repartition
-                     if (.NOT. air_data%reuse_one_point_classical_prolong) then
+                     call one_point_shell_repartition(repart_targets, air_data%prolongators(our_level), &
+                              air_data%reuse(our_level)%reuse_is(IS_REPARTITION))
 
+                  else
+                     ! Any other matrix-free one point prolongator has to be assembled to be repartitioned
+                     if (is_one_point_shell(air_data%prolongators(our_level))) then
+                        call assemble_one_point_shell(air_data%prolongators(our_level), temp_mat)
+                        call MatDestroy(air_data%prolongators(our_level), ierr)
+                        air_data%prolongators(our_level) = temp_mat
+                     end if
+                     temp_mat = air_data%reuse(our_level)%reuse_mat(MAT_P_REPARTITIONED)
+                     if (.NOT. PetscObjectIsNull(temp_mat)) then
+
+                        ! If we've got a one point classical prolongator then we just use the existing repartitioned
+                        ! one so we don't need to repartition
+                        if (.NOT. air_data%reuse_one_point_classical_prolong) then
+
+                           call MatCreateSubMatrix(air_data%prolongators(our_level), &
+                                       is_unchanged, air_data%reuse(our_level)%reuse_is(IS_REPARTITION), &
+                                       MAT_REUSE_MATRIX, &
+                                       air_data%reuse(our_level)%reuse_mat(MAT_P_REPARTITIONED), ierr)                     
+
+                           call MatDestroy(air_data%prolongators(our_level), ierr)
+                           call MatDuplicate(air_data%reuse(our_level)%reuse_mat(MAT_P_REPARTITIONED), &
+                                    MAT_COPY_VALUES, air_data%prolongators(our_level), ierr)                                 
+                        end if
+                     else
                         call MatCreateSubMatrix(air_data%prolongators(our_level), &
                                     is_unchanged, air_data%reuse(our_level)%reuse_is(IS_REPARTITION), &
-                                    MAT_REUSE_MATRIX, &
-                                    air_data%reuse(our_level)%reuse_mat(MAT_P_REPARTITIONED), ierr)                     
+                                    MAT_INITIAL_MATRIX, &
+                                    air_data%reuse(our_level)%reuse_mat(MAT_P_REPARTITIONED), ierr)
 
                         call MatDestroy(air_data%prolongators(our_level), ierr)
                         call MatDuplicate(air_data%reuse(our_level)%reuse_mat(MAT_P_REPARTITIONED), &
-                                 MAT_COPY_VALUES, air_data%prolongators(our_level), ierr)                                 
+                                    MAT_COPY_VALUES, air_data%prolongators(our_level), ierr)                                 
                      end if
-                  else
-                     call MatCreateSubMatrix(air_data%prolongators(our_level), &
-                                 is_unchanged, air_data%reuse(our_level)%reuse_is(IS_REPARTITION), &
-                                 MAT_INITIAL_MATRIX, &
-                                 air_data%reuse(our_level)%reuse_mat(MAT_P_REPARTITIONED), ierr)
 
-                     call MatDestroy(air_data%prolongators(our_level), ierr)
-                     call MatDuplicate(air_data%reuse(our_level)%reuse_mat(MAT_P_REPARTITIONED), &
-                                 MAT_COPY_VALUES, air_data%prolongators(our_level), ierr)                                 
-                  end if
-
-                  ! Delete temporary if not reusing
-                  if (.NOT. air_data%options%reuse_sparsity .OR. &
-                      .NOT. REUSE_MAT_ACTIVE(MAT_P_REPARTITIONED, air_data%options%reuse_amount)) then
-                     call MatDestroy(air_data%reuse(our_level)%reuse_mat(MAT_P_REPARTITIONED), ierr)
+                     ! Delete temporary if not reusing
+                     if (.NOT. air_data%options%reuse_sparsity .OR. &
+                         .NOT. REUSE_MAT_ACTIVE(MAT_P_REPARTITIONED, air_data%options%reuse_amount)) then
+                        call MatDestroy(air_data%reuse(our_level)%reuse_mat(MAT_P_REPARTITIONED), ierr)
+                     end if
                   end if
                   
                   ! ~~~~~~~~~~~~~~~~~~
                   ! If need to repartition a restrictor
                   ! ~~~~~~~~~~~~~~~~~~
-                  if (.NOT. air_data%options%symmetric) then
+                  if (.NOT. air_data%options%symmetric .AND. .NOT. r_on_device) then
 
                      ! Repartition the restrictor matrix
                      temp_mat = air_data%reuse(our_level)%reuse_mat(MAT_R_REPARTITIONED)
@@ -992,6 +1060,11 @@ module air_mg_setup
                         call MatDestroy(air_data%reuse(our_level)%reuse_mat(MAT_R_REPARTITIONED), ierr)
                      end if
                   end if
+
+                  ! The matrices moved on the device should be the ones moved on the host
+                  call repartition_debug_finish(repart_debug, air_data%coarse_matrix(our_level_coarse), &
+                           air_data%restrictors(our_level))
+                  call repartition_targets_free(repart_targets)
 
                   ! ~~~~~~~~~~~~~~~~~~
                   ! If need to repartition the coarse right and left near-nullspace vectors

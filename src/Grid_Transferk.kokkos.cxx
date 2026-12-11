@@ -875,6 +875,136 @@ PETSC_INTERN void one_point_shell_assemble_kokkos(Mat *P, Mat *output_mat)
 
 //------------------------------------------------------------------------------------------------------------------------
 
+// Renumbers the columns of a one point shell P after the processor agglomeration has moved the
+// coarse rows to new ranks (targets_handle, from the device partitioner), replacing P by a new
+// one point shell. This is MatCreateSubMatrix on P with all its rows and the repartitioning
+// index set as the columns, but P stays matrix-free and everything happens on the device
+// The rows of P don't move. The new number of each row's coarse point comes from the new
+// numbering of our own coarse points, or along P's halo PetscSF for the coarse points of other
+// ranks; rows whose coarse point is now on another rank become the new ghost rows
+// Collective
+PETSC_INTERN void one_point_shell_repartition_kokkos(Mat *P, void **targets_handle)
+{
+   OnePointShellCtx *c;
+   MPI_Comm MPI_COMM_MATRIX;
+   PetscInt global_rows, global_cols;
+   // Collective, so an error on one rank aborts rather than leaving the others waiting
+   PetscCallAbort(PETSC_COMM_SELF, PetscObjectGetComm((PetscObject)*P, &MPI_COMM_MATRIX));
+   PetscCallAbort(MPI_COMM_MATRIX, MatShellGetContext(*P, &c));
+   PetscCallAbort(MPI_COMM_MATRIX, MatGetSize(*P, &global_rows, &global_cols));
+   auto exec = PetscGetKokkosExecutionSpace();
+
+   // The new global number of our coarse points and our coarse points after the move
+   PetscIntKokkosView newnum_d;
+   PetscInt new_local_cols, new_col_start;
+   repartition_numbering_kokkos(*targets_handle, newnum_d, new_local_cols, new_col_start);
+   if (static_cast<PetscInt>(newnum_d.extent(0)) != c->local_cols) {
+      SETERRABORT(MPI_COMM_MATRIX, PETSC_ERR_ARG_SIZ, "The columns of the one point prolongator are not laid out like the repartitioned rows");
+   }
+   const PetscInt new_col_end = new_col_start + new_local_cols;
+   const PetscInt local_rows = c->local_rows;
+
+   // The new numbers of the ghost coarse points
+   PetscIntKokkosView ghost_num_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, exec, "ghost_num_d"), c->n_ghost_cols);
+   if (c->sf)
+   {
+      PetscCallAbort(MPI_COMM_MATRIX, sf_sync_before_begin_kokkos());
+      PetscCallAbort(MPI_COMM_MATRIX, PetscSFBcastWithMemTypeBegin(c->sf, MPIU_INT, PETSC_MEMTYPE_KOKKOS, newnum_d.data(), PETSC_MEMTYPE_KOKKOS, ghost_num_d.data(), MPI_REPLACE));
+      PetscCallAbort(MPI_COMM_MATRIX, PetscSFBcastEnd(c->sf, MPIU_INT, newnum_d.data(), ghost_num_d.data(), MPI_REPLACE));
+      PetscCallAbort(MPI_COMM_MATRIX, sf_sync_after_end_kokkos());
+   }
+
+   // The new global column of each row's entry, -1 for an empty row
+   PetscIntKokkosView col_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, exec, "col_d"), local_rows);
+   {
+      auto target_d = c->target_d;
+      auto ghost_rows_d = c->ghost_rows_d, ghost_idx_d = c->ghost_idx_d;
+      Kokkos::parallel_for(
+         Kokkos::RangePolicy<>(exec, 0, local_rows), KOKKOS_LAMBDA(const PetscInt i) {
+            const PetscInt t = target_d(i);
+            col_d(i) = t >= 0 ? newnum_d(t) : -1;
+      });
+      Kokkos::parallel_for(
+         Kokkos::RangePolicy<>(exec, 0, c->n_ghost_rows), KOKKOS_LAMBDA(const PetscInt k) {
+            col_d(ghost_rows_d(k)) = ghost_num_d(ghost_idx_d(k));
+      });
+   }
+
+   OnePointShellCtx *c_new = new OnePointShellCtx();
+   c_new->mpi = c->mpi;
+   c_new->local_rows = local_rows;
+   c_new->local_cols = new_local_cols;
+   c_new->col_start = new_col_start;
+
+   // The local column of each row's entry, or -1, and the rows whose entry is now on another
+   // rank in increasing order, with its global column
+   PetscInt n_ghost_rows = 0;
+   Kokkos::parallel_reduce(
+      Kokkos::RangePolicy<>(exec, 0, local_rows), KOKKOS_LAMBDA(const PetscInt i, PetscInt &count) {
+         if (col_d(i) >= 0 && (col_d(i) < new_col_start || col_d(i) >= new_col_end)) count++;
+   }, n_ghost_rows);
+   c_new->n_ghost_rows = n_ghost_rows;
+   c_new->target_d = PetscIntKokkosView(Kokkos::view_alloc(Kokkos::WithoutInitializing, exec, "target_d"), local_rows);
+   c_new->ghost_rows_d = PetscIntKokkosView(Kokkos::view_alloc(Kokkos::WithoutInitializing, exec, "ghost_rows_d"), n_ghost_rows);
+   c_new->ghost_idx_d = PetscIntKokkosView(Kokkos::view_alloc(Kokkos::WithoutInitializing, exec, "ghost_idx_d"), n_ghost_rows);
+   PetscIntKokkosView ghost_cols_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, exec, "ghost_cols_d"), n_ghost_rows);
+   {
+      auto target_d = c_new->target_d;
+      auto ghost_rows_d = c_new->ghost_rows_d, ghost_idx_d = c_new->ghost_idx_d;
+      Kokkos::parallel_scan(
+         Kokkos::RangePolicy<>(exec, 0, local_rows), KOKKOS_LAMBDA(const PetscInt i, PetscInt &upd, const bool final) {
+            const PetscInt col = col_d(i);
+            const bool local = col >= new_col_start && col < new_col_end;
+            if (final) target_d(i) = local ? col - new_col_start : -1;
+            if (col >= 0 && !local)
+            {
+               if (final)
+               {
+                  ghost_rows_d(upd) = i;
+                  ghost_idx_d(upd) = col;
+                  ghost_cols_d(upd) = col;
+               }
+               upd++;
+            }
+      });
+      // garray is the sorted off-rank coarse points, and the ghost rows index into it
+      sorted_unique_kokkos(ghost_cols_d, c_new->garray_d);
+      c_new->n_ghost_cols = static_cast<PetscInt>(c_new->garray_d.extent(0));
+      auto garray_d = c_new->garray_d;
+      const PetscInt n_ghost_cols = c_new->n_ghost_cols;
+      Kokkos::parallel_for(
+         Kokkos::RangePolicy<>(exec, 0, n_ghost_rows), KOKKOS_LAMBDA(const PetscInt k) {
+            ghost_idx_d(k) = binary_search_sorted(garray_d, n_ghost_cols, ghost_idx_d(k));
+      });
+      exec.fence();
+   }
+   if (c_new->mpi) c_new->ghost_d = PetscScalarKokkosView("ghost_d", c_new->n_ghost_cols);
+
+   Mat P_new;
+   PetscCallAbort(MPI_COMM_MATRIX, one_point_shell_create(MPI_COMM_MATRIX, global_rows, global_cols, c_new, &P_new));
+   if (c_new->mpi)
+   {
+      // The halo of coarse values, from their owners to the ranks with rows pointing at them
+      PetscInt *garray_host = NULL;
+      PetscCallAbort(MPI_COMM_MATRIX, PetscMalloc1(c_new->n_ghost_cols, &garray_host));
+      if (c_new->n_ghost_cols > 0)
+      {
+         Kokkos::deep_copy(PetscIntKokkosViewHost(garray_host, c_new->n_ghost_cols), c_new->garray_d);
+         PetscCallAbort(MPI_COMM_MATRIX, PetscLogGpuToCpu(c_new->n_ghost_cols * sizeof(PetscInt)));
+      }
+      PetscLayout cmap;
+      PetscCallAbort(MPI_COMM_MATRIX, MatGetLayouts(P_new, NULL, &cmap));
+      PetscCallAbort(MPI_COMM_MATRIX, PetscSFCreate(MPI_COMM_MATRIX, &c_new->sf));
+      PetscCallAbort(MPI_COMM_MATRIX, PetscSFSetGraphLayout(c_new->sf, cmap, c_new->n_ghost_cols, NULL, PETSC_COPY_VALUES, garray_host));
+      PetscCallAbort(MPI_COMM_MATRIX, PetscSFSetUp(c_new->sf));
+      PetscCallAbort(MPI_COMM_MATRIX, PetscFree(garray_host));
+   }
+   PetscCallAbort(MPI_COMM_MATRIX, MatDestroy(P));
+   *P = P_new;
+}
+
+//------------------------------------------------------------------------------------------------------------------------
+
 // Build the one point classical prolongator P = [W I]' straight from A_fc, where W has a
 // one in the column of the biggest entry in each row of A_fc
 // This gives the same matrix as generate_one_point_with_one_entry_from_sparse_kokkos followed

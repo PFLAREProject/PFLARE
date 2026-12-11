@@ -302,6 +302,7 @@ PETSC_VISIBILITY_INTERNAL void aij_device_access_get(Mat A, AIJDeviceAccess &acc
          acc.nonlocal_vals = r.a_nl;
          acc.nnz_nonlocal = r.j_nl.extent(0);
          acc.colmap = c->garray_h;
+         acc.colmap_d = r.garray_d.data();
          acc.sf = c->sf;
       }
       return;
@@ -396,6 +397,37 @@ static void remap_j_to_local_device(PetscIntKokkosView j_d, PetscIntKokkosView g
    });
    // Ensure the rewrite is finished before we return
    Kokkos::fence();
+}
+
+//------------------------------------------------------------------------------------------------------------------------
+
+// The sorted distinct values of vals_d as a new view of exactly that size; vals_d is sorted in place
+// Fences internally.
+PETSC_VISIBILITY_INTERNAL void sorted_unique_kokkos(PetscIntKokkosView vals_d, PetscIntKokkosView &unique_d)
+{
+   auto exec = PetscGetKokkosExecutionSpace();
+   const PetscInt n_vals = static_cast<PetscInt>(vals_d.extent(0));
+   PetscInt n_unique = 0;
+   if (n_vals > 0)
+   {
+      Kokkos::sort(exec, vals_d);
+      Kokkos::parallel_reduce(Kokkos::RangePolicy<>(exec, 0, n_vals), KOKKOS_LAMBDA(const PetscInt k, PetscInt &count) {
+         if (k == 0 || vals_d(k) != vals_d(k - 1)) count++;
+      }, n_unique);
+   }
+   unique_d = PetscIntKokkosView(Kokkos::view_alloc(Kokkos::WithoutInitializing, exec, "unique_d"), n_unique);
+   if (n_vals > 0)
+   {
+      auto out_d = unique_d;
+      Kokkos::parallel_scan(Kokkos::RangePolicy<>(exec, 0, n_vals), KOKKOS_LAMBDA(const PetscInt k, PetscInt &upd, const bool final) {
+         if (k == 0 || vals_d(k) != vals_d(k - 1))
+         {
+            if (final) out_d(upd) = vals_d(k);
+            upd++;
+         }
+      });
+   }
+   exec.fence();
 }
 
 //------------------------------------------------------------------------------------------------------------------------
