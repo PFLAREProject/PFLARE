@@ -987,19 +987,9 @@ PETSC_INTERN void one_point_shell_repartition_kokkos(Mat *P, void **targets_hand
    if (c_new->mpi)
    {
       // The halo of coarse values, from their owners to the ranks with rows pointing at them
-      PetscInt *garray_host = NULL;
-      PetscCallAbort(MPI_COMM_MATRIX, PetscMalloc1(c_new->n_ghost_cols, &garray_host));
-      if (c_new->n_ghost_cols > 0)
-      {
-         Kokkos::deep_copy(PetscIntKokkosViewHost(garray_host, c_new->n_ghost_cols), c_new->garray_d);
-         PetscCallAbort(MPI_COMM_MATRIX, PetscLogGpuToCpu(c_new->n_ghost_cols * sizeof(PetscInt)));
-      }
       PetscLayout cmap;
       PetscCallAbort(MPI_COMM_MATRIX, MatGetLayouts(P_new, NULL, &cmap));
-      PetscCallAbort(MPI_COMM_MATRIX, PetscSFCreate(MPI_COMM_MATRIX, &c_new->sf));
-      PetscCallAbort(MPI_COMM_MATRIX, PetscSFSetGraphLayout(c_new->sf, cmap, c_new->n_ghost_cols, NULL, PETSC_COPY_VALUES, garray_host));
-      PetscCallAbort(MPI_COMM_MATRIX, PetscSFSetUp(c_new->sf));
-      PetscCallAbort(MPI_COMM_MATRIX, PetscFree(garray_host));
+      halo_sf_from_garray_kokkos(MPI_COMM_MATRIX, cmap, c_new->n_ghost_cols, c_new->garray_d, &c_new->sf);
    }
    PetscCallAbort(MPI_COMM_MATRIX, MatDestroy(P));
    *P = P_new;
@@ -1211,9 +1201,7 @@ PETSC_INTERN void generate_one_point_P_from_sparse_kokkos(Mat *input_mat, PetscI
       if (mpi)
       {
          // The halo of coarse values, from their owners to the ranks with rows pointing at them
-         PetscCallVoid(PetscSFCreate(MPI_COMM_MATRIX, &c->sf));
-         PetscCallVoid(PetscSFSetGraphLayout(c->sf, cmap, c->n_ghost_cols, NULL, PETSC_COPY_VALUES, garray_host));
-         PetscCallVoid(PetscSFSetUp(c->sf));
+         halo_sf_from_garray_kokkos(MPI_COMM_MATRIX, cmap, c->n_ghost_cols, c->garray_d, &c->sf);
          PetscCallVoid(PetscFree(garray_host));
       }
    }

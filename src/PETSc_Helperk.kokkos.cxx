@@ -15,7 +15,7 @@
 
 struct RawShellCtx {
    RawAIJKokkos raw;
-   // garray on the host, and the halo SF built from it as MatSetUpMultiply_MPIAIJ does
+   // garray on the host, and the halo SF (the graph MatSetUpMultiply_MPIAIJ gives the Mvctx)
    PetscInt *garray_h = nullptr;
    PetscSF sf = NULL;
    // For the matrix-vector products (made on first use): the blocks as KokkosSparse matrices and the
@@ -225,6 +225,47 @@ PETSC_VISIBILITY_INTERNAL bool is_raw_shell(Mat A)
    return f == (PetscErrorCodeFn *)raw_shell_get_diagonal;
 }
 
+// The halo SF of a matrix's off-rank columns: leaf i is global column garray_d(i), rooted at the
+// local column of the rank that owns it in cmap. The owners are found on the device, so only the
+// graph comes to the host (the graph PetscSFSetGraphLayout gives from a host garray)
+// garray_d must be complete on PETSc's Kokkos execution space, where the search runs
+PETSC_VISIBILITY_INTERNAL void halo_sf_from_garray_kokkos(MPI_Comm comm, PetscLayout cmap, const PetscInt n_ghost, PetscIntKokkosView garray_d, PetscSF *sf)
+{
+   const PetscInt *ranges_h;
+   PetscInt local_cols;
+   PetscMPIInt size;
+   PetscCallMPIAbort(comm, MPI_Comm_size(comm, &size));
+   PetscCallAbort(comm, PetscLayoutGetRanges(cmap, &ranges_h));
+   PetscCallAbort(comm, PetscLayoutGetLocalSize(cmap, &local_cols));
+   PetscSFNode *iremote_h;
+   PetscCallAbort(comm, PetscMalloc1(n_ghost, &iremote_h));
+   if (n_ghost > 0)
+   {
+      auto exec = PetscGetKokkosExecutionSpace();
+      PetscIntKokkosView ranges_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, exec, "ranges_d"), size + 1);
+      Kokkos::deep_copy(exec, ranges_d, PetscIntConstKokkosViewHost(ranges_h, size + 1));
+      PetscCallAbort(comm, PetscLogCpuToGpu((size + 1) * sizeof(PetscInt)));
+      Kokkos::View<PetscSFNode *> iremote_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, exec, "iremote_d"), n_ghost);
+      Kokkos::parallel_for(
+         Kokkos::RangePolicy<>(exec, 0, n_ghost), KOKKOS_LAMBDA(const PetscInt i) {
+            // The last rank whose range starts at or before the column (so not an empty rank)
+            const PetscInt g = garray_d(i);
+            const PetscInt rank = lower_bound_sorted(ranges_d.data(), 0, size + 1, g + 1) - 1;
+            iremote_d(i).rank = rank;
+            iremote_d(i).index = g - ranges_d(rank);
+         });
+      Kokkos::deep_copy(exec, Kokkos::View<PetscSFNode *, Kokkos::HostSpace>(iremote_h, n_ghost), iremote_d);
+      exec.fence();
+      PetscCallAbort(comm, PetscLogGpuToCpu(n_ghost * sizeof(PetscSFNode)));
+   }
+   PetscCallAbort(comm, PetscSFCreate(comm, sf));
+   PetscCallAbort(comm, PetscSFSetFromOptions(*sf));
+   PetscCallAbort(comm, PetscSFSetGraph(*sf, local_cols, n_ghost, NULL, PETSC_OWN_POINTER, iremote_h, PETSC_OWN_POINTER));
+   // The scatter options VecScatterCreate reads (-vecscatter_merge), for the SFs used as VecScatters
+   PetscCallAbort(comm, VecScatterSetFromOptions(*sf));
+   PetscCallAbort(comm, PetscSFSetUp(*sf));
+}
+
 PETSC_VISIBILITY_INTERNAL void raw_shell_create_kokkos(const RawAIJKokkos &raw, Mat *A)
 {
    RawShellCtx *c = new RawShellCtx();
@@ -239,20 +280,13 @@ PETSC_VISIBILITY_INTERNAL void raw_shell_create_kokkos(const RawAIJKokkos &raw, 
          Kokkos::deep_copy(garray_h, raw.garray_d);
          PetscCallAbort(PETSC_COMM_SELF, PetscLogGpuToCpu(raw.col_ao * sizeof(PetscInt)));
       }
-      // The halo SF, made the way MatSetUpMultiply_MPIAIJ makes the Mvctx
-      Vec gvec, lvec;
-      IS from, to;
-      PetscCallAbort(PETSC_COMM_SELF, VecCreateMPIWithArray(raw.comm, 1, raw.local_cols, raw.global_cols, NULL, &gvec));
-      // As MatSetUpMultiply_MPIAIJ, whose lvec comes from MatCreateVecs of the (Kokkos) nonlocal block;
-      // array-less, as only its layout and type are needed here
-      PetscCallAbort(PETSC_COMM_SELF, VecCreateSeqKokkosWithArray(PETSC_COMM_SELF, 1, raw.col_ao, NULL, &lvec));
-      PetscCallAbort(PETSC_COMM_SELF, ISCreateGeneral(PETSC_COMM_SELF, raw.col_ao, c->garray_h, PETSC_COPY_VALUES, &from));
-      PetscCallAbort(PETSC_COMM_SELF, ISCreateStride(PETSC_COMM_SELF, raw.col_ao, 0, 1, &to));
-      PetscCallAbort(PETSC_COMM_SELF, VecScatterCreate(gvec, from, lvec, to, &c->sf));
-      PetscCallAbort(PETSC_COMM_SELF, ISDestroy(&from));
-      PetscCallAbort(PETSC_COMM_SELF, ISDestroy(&to));
-      PetscCallAbort(PETSC_COMM_SELF, VecDestroy(&gvec));
-      PetscCallAbort(PETSC_COMM_SELF, VecDestroy(&lvec));
+      // The halo SF: the same graph VecScatterCreate gives the Mvctx in MatSetUpMultiply_MPIAIJ,
+      // built directly as that costs seconds on a level with millions of ghosts (an agglomerated
+      // R keeps its fine columns)
+      PetscLayout map;
+      PetscCallAbort(PETSC_COMM_SELF, PetscLayoutCreateFromSizes(raw.comm, raw.local_cols, raw.global_cols, 1, &map));
+      halo_sf_from_garray_kokkos(raw.comm, map, raw.col_ao, raw.garray_d, &c->sf);
+      PetscCallAbort(PETSC_COMM_SELF, PetscLayoutDestroy(&map));
    }
    PetscCallAbort(PETSC_COMM_SELF, MatCreateShell(raw.comm, raw.local_rows, raw.local_cols, raw.global_rows, raw.global_cols, c, A));
    PetscCallAbort(PETSC_COMM_SELF, MatShellSetContextDestroy(*A, raw_shell_destroy));
@@ -1161,17 +1195,6 @@ static void launch_one_entry_per_row(const OneEntryPerRowFunctor &functor, const
    team_size = std::min(team_size, probe.team_size_max(functor, Kokkos::ParallelForTag()));
    const int league_size = static_cast<int>((functor.nrows + team_size - 1) / team_size);
    Kokkos::parallel_for(Kokkos::TeamPolicy<Tag>(exec, league_size, team_size, vector_length), functor);
-}
-
-// The first position in the sorted j[start, end) that is not below key
-KOKKOS_INLINE_FUNCTION PetscInt lower_bound_sorted(const PetscInt *j, PetscInt start, PetscInt end, const PetscInt key)
-{
-   while (start < end) {
-      const PetscInt mid = start + (end - start) / 2;
-      if (j[mid] < key) start = mid + 1;
-      else end = mid;
-   }
-   return start;
 }
 
 //------------------------------------------------------------------------------------------------------------------------

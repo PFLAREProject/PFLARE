@@ -71,7 +71,7 @@ PETSC_VISIBILITY_INTERNAL void mat_duplicate_copy_plus_diag_raw_kokkos(Mat *inpu
 
 // ~~~~~~~~~~~~~~~~~~
 // Level matrices kept as device views (a "raw shell"): a MATSHELL whose context holds the blocks as a
-// RawAIJKokkos, a host copy of garray and a halo PetscSF built as PETSc builds an MPIAIJ matrix's
+// RawAIJKokkos, a host copy of garray and a halo PetscSF with the graph of an MPIAIJ matrix's
 // Mvctx. The setup kernels read either kind of matrix through AIJDeviceAccess (PETSc_Helperk)
 // ~~~~~~~~~~~~~~~~~~
 // Device access to an AIJ matrix's blocks, from a MATSEQAIJKOKKOS / MATMPIAIJKOKKOS or a raw shell
@@ -99,6 +99,8 @@ PETSC_VISIBILITY_INTERNAL bool is_raw_shell(Mat A);
 // Fill acc from A (a Kokkos AIJ matrix or a raw shell); restore after use
 PETSC_VISIBILITY_INTERNAL void aij_device_access_get(Mat A, AIJDeviceAccess &acc);
 PETSC_VISIBILITY_INTERNAL void aij_device_access_restore(AIJDeviceAccess &acc);
+// The halo SF of a matrix's off-rank columns garray_d in the column layout cmap (PETSc_Helperk)
+PETSC_VISIBILITY_INTERNAL void halo_sf_from_garray_kokkos(MPI_Comm comm, PetscLayout cmap, const PetscInt n_ghost, PetscIntKokkosView garray_d, PetscSF *sf);
 // Makes a raw shell holding raw (the shell shares the views; raw is left as it was)
 PETSC_VISIBILITY_INTERNAL void raw_shell_create_kokkos(const RawAIJKokkos &raw, Mat *A);
 // The global column and value of each row's entry in a one point shell prolongator
@@ -286,6 +288,18 @@ PetscInt binary_search_sorted(const ViewType &sorted_view, const PetscInt size, 
          hi = mid - 1;
    }
    return -1;
+}
+
+// The first position in the sorted j[start, end) that is not below key
+template <typename T, typename KeyType>
+KOKKOS_INLINE_FUNCTION PetscInt lower_bound_sorted(const T *j, PetscInt start, PetscInt end, const KeyType key)
+{
+   while (start < end) {
+      const PetscInt mid = start + (end - start) / 2;
+      if (j[mid] < key) start = mid + 1;
+      else end = mid;
+   }
+   return start;
 }
 
 #endif

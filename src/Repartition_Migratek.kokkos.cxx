@@ -76,18 +76,12 @@ constexpr PetscInt64 rp_max_message_bytes = PetscInt64(1) << 30;
 // modest message unit even with very long rows
 constexpr PetscInt64 rp_max_chunk = PetscInt64(1) << 24;
 
-// The segment that place k is in: the last s in [0, n_seg) with first_d(s) <= k
+// The segment that place k is in: the last s in [0, n_seg) with first_d(s) <= k (first_d(0) <= k,
+// and first_d must be contiguous)
 template <class FirstView>
 KOKKOS_INLINE_FUNCTION PetscInt rp_segment_of(const FirstView &first_d, const PetscInt n_seg, const PetscInt k)
 {
-   PetscInt lo = 0, hi = n_seg - 1;
-   while (lo < hi)
-   {
-      const PetscInt mid = (lo + hi + 1) / 2;
-      if (first_d(mid) <= k) lo = mid;
-      else hi = mid - 1;
-   }
-   return lo;
+   return lower_bound_sorted(first_d.data(), 0, n_seg, k + 1) - 1;
 }
 
 // Small arrays (one entry per pair of ranks) to the device
