@@ -38,7 +38,7 @@ int main(int argc, char **args)
   KSP        ksp;
   PC         pc;
   PetscInt   n = 60, rows, cols, rows_new, cols_new, i;
-  PetscReal *coeffs, *saved, *scratch, diff, expected;
+  PetscReal *coeffs, *saved, *scratch, diff, ref_norm, tol, expected;
   PCPFLAREINVType type;
   PetscErrorCode ierr;
 
@@ -85,6 +85,10 @@ int main(int argc, char **args)
   // Set different coefficients - the inverse that is already built must be untouched
   // The allocations in between are there to reuse the memory of the old stored
   // coefficients, in case the inverse is still (wrongly) pointing at it
+  // The two applies are only compared to a few ulps: a parallel transposed
+  // matvec on a threaded backend (e.g., aijkokkos on OpenMP) sums with atomics,
+  // so it isn't bitwise reproducible. Wrongly using the new coefficients (half
+  // the old ones) would change the result by O(1)
   // ~~~~~~~~~~~~~~~~~~
   PetscCall(PCApply(pc, b, y_before));
   PetscCall(PCPFLAREINVSetPolyCoeffs(pc, saved, rows, cols));
@@ -95,17 +99,21 @@ int main(int argc, char **args)
     free(scratch);
   }
   PetscCall(PCApply(pc, b, y_after));
+  PetscCall(VecNorm(y_before, NORM_INFINITY, &ref_norm));
+  tol = 100.0 * PETSC_MACHINE_EPSILON * ref_norm;
   PetscCall(VecAXPY(y_after, -1.0, y_before));
   PetscCall(VecNorm(y_after, NORM_INFINITY, &diff));
-  PetscCheck(diff == 0.0, PETSC_COMM_WORLD, PETSC_ERR_PLIB, "PCApply changed after PCPFLAREINVSetPolyCoeffs without a setup, difference %g", (double)diff);
+  PetscCheck(diff <= tol, PETSC_COMM_WORLD, PETSC_ERR_PLIB, "PCApply changed after PCPFLAREINVSetPolyCoeffs without a setup, difference %g, tolerance %g", (double)diff, (double)tol);
 
   // And the same for the transposed apply
   PetscCall(PCApplyTranspose(pc, b, y_before));
   PetscCall(PCPFLAREINVSetPolyCoeffs(pc, saved, rows, cols));
   PetscCall(PCApplyTranspose(pc, b, y_after));
+  PetscCall(VecNorm(y_before, NORM_INFINITY, &ref_norm));
+  tol = 100.0 * PETSC_MACHINE_EPSILON * ref_norm;
   PetscCall(VecAXPY(y_after, -1.0, y_before));
   PetscCall(VecNorm(y_after, NORM_INFINITY, &diff));
-  PetscCheck(diff == 0.0, PETSC_COMM_WORLD, PETSC_ERR_PLIB, "PCApplyTranspose changed after PCPFLAREINVSetPolyCoeffs without a setup, difference %g", (double)diff);
+  PetscCheck(diff <= tol, PETSC_COMM_WORLD, PETSC_ERR_PLIB, "PCApplyTranspose changed after PCPFLAREINVSetPolyCoeffs without a setup, difference %g, tolerance %g", (double)diff, (double)tol);
 
   // ~~~~~~~~~~~~~~~~~~
   // The next setup must keep the coefficients we set
