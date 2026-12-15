@@ -812,7 +812,7 @@ module air_mg_setup
                ! If not, then we have to compute the ratio on each level to check if they need to be 
                if (.NOT. air_data%allocated_matrices_A_ff(our_level)) then
                   call compute_mat_ratio_local_nonlocal_nnzs(air_data%coarse_matrix(our_level_coarse), &
-                           no_active_cores, ratio_local_nnzs_off_proc)
+                           ratio_local_nnzs_off_proc)
                end if
 
                ! Let's check the size of the coarse matrix

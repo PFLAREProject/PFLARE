@@ -93,7 +93,7 @@ Repartitioning the coarse grids is important for performance. It improves the ra
 
 This is typically visible in the cost of SpGEMMs during the setup increasing considerably in the middle of the hierarchy. Using the option `-pc_air_print_stats_timings` outputs the cumulative timers across the setup and the Python script `tools/parse_pflare_output.py` can be used to extract timings from the saved terminal output.
 
-The repartitioning is triggered when the average ratio of local to non-local non-zeros drops below `-pc_air_processor_agglom_ratio` (default 2). When triggered, the number of active MPI ranks is halved (matching the expected coarsening rate of around 1/2 in advection-type problems).
+The repartitioning is triggered when the ratio of local to non-local non-zeros, each summed over all the MPI ranks, drops below `-pc_air_processor_agglom_ratio` (default 2). When triggered, the number of active MPI ranks is halved (matching the expected coarsening rate of around 1/2 in advection-type problems).
 
 ### 2) Truncating the hierarchy
 

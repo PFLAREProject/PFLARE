@@ -34,13 +34,17 @@ module repartition
 
 ! -------------------------------------------------------------------------------------------------------------------------------
 
-   subroutine compute_mat_ratio_local_nonlocal_nnzs(input_mat, no_active_cores, ratio)
-      
-      ! Computes the local to non local ratios of nnzs in input_mat
+   subroutine compute_mat_ratio_local_nonlocal_nnzs(input_mat, ratio)
+
+      ! Computes the ratio of local to non local nnzs in input_mat, over all ranks:
+      ! the sum of the local nnzs over the sum of the non local nnzs (0 if there are none)
+      ! This used to be the average over the active ranks of each rank's own ratio, but that
+      ! is dominated by any rank with very few non local nnzs: after a processor agglomeration
+      ! that leaves a rank with almost none the average stayed high for several levels while
+      ! most ranks had a low ratio, so the next agglomeration came late
 
       ! ~~~~~~
       type(tMat), target, intent(in)      :: input_mat
-      PetscInt, intent(in)                :: no_active_cores
       PetscReal, intent(out)                   :: ratio
 
       ! Local
@@ -48,32 +52,23 @@ module repartition
       integer :: errorcode
       PetscErrorCode :: ierr
       MPIU_Comm :: MPI_COMM_MATRIX      
-      PetscReal :: ratio_parallel
+      PetscReal :: nnzs_local(2), nnzs_global(2)
 
       ! ~~~~~~  
 
       call PetscObjectGetComm(input_mat, MPI_COMM_MATRIX, ierr)      
       call MatGetNNZs_both(input_mat, local_nnzs, off_proc_nnzs)
-      
-      ! ~~~~~~~~~~~
-      ! Get the ratio of local to non-local nnzs
-      ! ~~~~~~~~~~~
-      ! If a processor is entirely local, don't include it in the ratio
-      ! It's a bit hard to decide here what to do, as we don't want to comm how many 
-      ! processors actually have non local work
-      ! So the proxy for that is no_active_cores but
-      ! there is no guarantee that that many procs all have nonlocal entries
-      if (off_proc_nnzs == 0) then
+
+      ! Summed as reals: the totals can be more than a 32 bit PetscInt holds
+      nnzs_local(1) = real(local_nnzs, kind=kind(ratio))
+      nnzs_local(2) = real(off_proc_nnzs, kind=kind(ratio))
+      call MPI_Allreduce(nnzs_local, nnzs_global, 2, MPIU_REAL, MPI_SUM, MPI_COMM_MATRIX, errorcode)
+
+      if (nnzs_global(2) == 0) then
          ratio = 0
       else
-         ratio = real(local_nnzs, kind=kind(ratio))/real(off_proc_nnzs, kind=kind(ratio))
+         ratio = nnzs_global(1) / nnzs_global(2)
       end if
-
-      call MPI_Allreduce(ratio, ratio_parallel, 1, MPIU_REAL, MPI_SUM, MPI_COMM_MATRIX, errorcode)
-
-      ratio = ratio_parallel  
-      ! Only divide by the number of processors that are active
-      ratio = ratio / real(no_active_cores, kind=kind(ratio))
 
    end subroutine      
    
