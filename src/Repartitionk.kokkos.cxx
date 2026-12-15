@@ -1,5 +1,6 @@
 // Our petsc kokkos definitions - has to go first
 #include "repartition_kokkos.hpp"
+#include <petscblaslapack.h>
 #include <Kokkos_Sort.hpp>
 #include <KokkosSparse_SortCrs.hpp>
 #include <algorithm>
@@ -21,13 +22,33 @@
 // Goal: new_size groups of rows, each holding at most 1.05x the average nonzeros, with few
 // nonzeros whose row and column are in different groups (the "cut").
 //
-// Step 1 (host, small): each rank counts the nonzeros it has into every other rank, giving a
-//   rank graph that is gathered on one rank. That rank splits the ranks into groups: every
-//   split for <= 10 ranks; otherwise a few candidates (runs of consecutive ranks, plus METIS
-//   on the rank graph if PETSc has ParMETIS) improved by moving and swapping single ranks
-//   (rp_refine_grouping, about linear in the number of ranks). Both keep the lowest cut among
-//   groupings with every group within 20% of the average (rp_grouping_better). Merging onto
-//   one rank skips all of this. Every row starts in its rank's group.
+// Step 1 (device and host, small): the groups start from clumps of rows.
+//   a. With more than 24 ranks, each rank counts the nonzeros it has into every other rank,
+//      giving a rank graph that is gathered on one rank. That rank splits the ranks into
+//      blocks of about 16, or bigger if needed for a block to make about 4 groups or more
+//      (up to 256 ranks; with more ranks than that merging into each handful of groups,
+//      every block is one group of whole ranks) (a few candidates: runs of consecutive ranks, plus METIS on the rank graph if PETSc has
+//      ParMETIS, improved by moving and swapping single ranks, rp_refine_grouping, about
+//      linear in the number of ranks). Each block gets a whole number of the groups, and
+//      ranks then move between neighbouring blocks so each block's nonzeros match that
+//      number. With 24 ranks or fewer there is one block and no rank graph.
+//   b. In each block that makes more than one group, every rank cuts its rows into clumps on
+//      the device, grown from seeds over the local entries. A block has 128 clumps for each
+//      of its groups (at most 4096), shared between its ranks by their nonzeros: 64 a rank
+//      when 16 ranks merge into 8, down to one a rank when very many merge. On a rank with
+//      very many rows, small clumps (16 times the entries of a row) are grown first and the
+//      clumps are grown over those, which bounds the passes. It then sends its clump graph
+//      (the nonzeros of each clump and between clumps: a few thousand numbers) to the first
+//      rank of its block. That rank splits the block's clump graph into the block's groups
+//      by recursive spectral bisection (rp_spectral_parts; a Lanczos iteration and a small
+//      LAPACK eigensolve), improves the split by moving single clumps, and sends each
+//      clump's group back. It also tries the groups of whole ranks that rp_group_ranks makes
+//      on the same graph (which calls METIS on that small graph if PETSc has ParMETIS and
+//      the block has more than 10 ranks) and keeps them if their cut is lower. So the groups
+//      can cut through ranks along the strong couplings, which grouping whole ranks cannot,
+//      and no rank ever holds more than its block's clump graph (the block's clump budget
+//      plus one vertex for each of its ranks).
+//   Merging onto one rank skips all of this.
 // Step 2 (flow, only if a group is over 1.05x the average): the group weights are evened
 //   out by a diffusion on the graph of groups, moving whole layers of rows inward from the
 //   group boundaries (see "Step 2, the flow" before the sweeps).
@@ -46,6 +67,12 @@
 // for every row, ghost and halo pair: 4 slots (9 ints) to start with. A row that touches more
 // other groups than that does not move that sweep; only if more than 1% of the rows do (a
 // small level split into many groups) are the slots doubled on every rank, up to 16 (33 ints).
+// Step 1 adds two ints and a byte per row while the clumps grow, then two ints per row and one
+// per ghost until the clumps have their groups (all freed before the sweeps), two ints per
+// ghost for the clump graph, two ints for each clump a rank of this rank's block could have
+// (64 times the ranks of the block), an int per rank, and a clump graph of at most 64 x (64 +
+// the clumps of the block next to this rank) counts. With blocks, the rank graph adds an int
+// and a 64 bit int per ghost.
 // On top of that, every rank holds a few numbers per group (the per-sweep reduction is over the
 // groups) and, during the flow, a few per flow edge (every rank gets the flows); the per-layer
 // weights and each batch's work are only over the edges out of this rank's own groups.
@@ -53,7 +80,8 @@
 // Ranks without rows run exactly the same code as the ranks with rows, with empty arrays:
 // the same PetscSF calls on the halo SF and its multi-SF, and the same reductions on the
 // matrix's communicator, in the same order (they add zeros). Every decision that changes
-// what is communicated is taken from reduced values, so all ranks follow the same branches.
+// what is communicated is taken from reduced values or from the layout, so all ranks follow the
+// same branches.
 // That works with any PetscSF type (neighbourhood collectives included) and needs no
 // communicator of the ranks with rows.
 //------------------------------------------------------------------------------------------------------------------------
@@ -77,6 +105,19 @@ constexpr PetscInt64 rp_ovf_fraction = 100;
 // The flow (see "Step 2, the flow"): at most this many rounds, layers labelled between
 // communications, layers in all, and iterations of the diffusion solve
 constexpr int rp_flow_rounds = 3, rp_flow_batch = 32, rp_flow_max_layers = 8192, rp_flow_cg_its = 2000;
+// Step 1 (see the top of the file): the ranks in a block, the most clumps a rank makes and how
+// many clumps a new group should be made of, the rows of a small clump as a multiple of the
+// non-zeros of a row (and the fewest), the fewest small clumps in a clump for small clumps to
+// be used at all, the most passes that grow the small clumps and the clumps, and the most
+// Lanczos steps of the spectral split
+constexpr int rp_block_ranks = 16, rp_clumps_max = 64, rp_clumps_per_group = 128;
+// The fewest groups a block should make, the most ranks in a block that is split into clumps,
+// and the most clumps the ranks of a block share
+constexpr int rp_block_groups_min = 4, rp_block_ranks_max = 256, rp_block_clumps = 4096;
+constexpr PetscInt rp_small_stencils = 16, rp_small_rows_min = 64, rp_small_per_clump = 16;
+constexpr int rp_grow_small = 64, rp_grow_large = 64, rp_lanczos_max = 150;
+// A row or small clump that no clump has reached yet
+constexpr int RP_NO_CLUMP = std::numeric_limits<int>::max();
 // Sort keys are group (20 bits), priority (12 bits), local row (32 bits)
 constexpr int RP_PRIO_MAX = 4095;
 constexpr uint64_t RP_NOKEY = ~uint64_t(0);
@@ -709,6 +750,294 @@ void rp_refine_grouping(std::vector<int> &gp, const int n_groups, const PetscInt
    }
 }
 
+// The eigenvalues (in d on return, increasing) and eigenvectors (column j of z is z[i * m + j])
+// of the symmetric tridiagonal matrix with diagonal d and off diagonal e (e[i] joins i and
+// i + 1), from LAPACK. Returns false if it did not converge
+bool rp_tridiag_eig(std::vector<double> &d, const std::vector<double> &e, std::vector<double> &z)
+{
+   const int m = static_cast<int>(d.size());
+   z.assign(static_cast<size_t>(m) * m, 0.0);
+   if (m == 0) return true;
+   PetscBLASInt bm, info = 0;
+   PetscCallAbort(PETSC_COMM_SELF, PetscBLASIntCast(m, &bm));
+   std::vector<PetscReal> dr(m), er(m, 0.0), zr(static_cast<size_t>(m) * m), work(2 * static_cast<size_t>(m) + 2);
+   for (int i = 0; i < m; i++) dr[i] = static_cast<PetscReal>(d[i]);
+   for (int i = 0; i < m - 1; i++) er[i] = static_cast<PetscReal>(e[i]);
+   LAPACKREALstev_("V", &bm, dr.data(), er.data(), zr.data(), &bm, work.data(), &info);
+   if (info != 0) return false;
+   for (int i = 0; i < m; i++)
+   {
+      d[i] = static_cast<double>(dr[i]);
+      // LAPACK stores the eigenvectors by column
+      for (int c = 0; c < m; c++) z[static_cast<size_t>(i) * m + c] = static_cast<double>(zr[static_cast<size_t>(c) * m + i]);
+   }
+   return true;
+}
+
+// A vector that orders the vertices of a small weighted graph for cutting it in two: close to
+// the eigenvector of the smallest eigenvalue of the graph Laplacian among the vectors that sum
+// to zero (the Fiedler vector), from at most rp_lanczos_max Lanczos steps with full
+// reorthogonalisation. Vertices joined by heavy edges get close values, so cutting the order
+// in two cuts light edges. The graph is symmetric (xadj, adj, ew). Deterministic
+void rp_fiedler(const int nv, const std::vector<int> &xadj, const std::vector<int> &adj, const std::vector<double> &ew, \
+               std::vector<double> &f)
+{
+   f.assign(nv, 0.0);
+   for (int i = 0; i < nv; i++) f[i] = i;
+   if (nv <= 2) return;
+   const int m_max = std::min(nv - 1, rp_lanczos_max);
+   std::vector<std::vector<double>> V;
+   std::vector<double> alpha, beta, w(nv);
+   // Take the mean out of a vector
+   auto no_mean = [&](std::vector<double> &x) {
+      double mean = 0.0;
+      for (int i = 0; i < nv; i++) mean += x[i];
+      mean /= nv;
+      for (int i = 0; i < nv; i++) x[i] -= mean;
+   };
+   auto norm = [&](const std::vector<double> &x) {
+      double sum = 0.0;
+      for (int i = 0; i < nv; i++) sum += x[i] * x[i];
+      return sqrt(sum);
+   };
+   // The size of the Laplacian, to tell when the Lanczos vectors span an invariant subspace
+   double scale = 0.0;
+   for (int i = 0; i < nv; i++)
+   {
+      double deg = 0.0;
+      for (int k = xadj[i]; k < xadj[i + 1]; k++) deg += ew[k];
+      scale = std::max(scale, deg);
+   }
+   if (scale == 0.0) return;
+   // A fixed start with no particular structure
+   std::vector<double> v(nv);
+   for (int i = 0; i < nv; i++) v[i] = static_cast<double>((static_cast<unsigned>(i) * 2654435761u) >> 8 & 0xffffu) / 65536.0 - 0.5;
+   no_mean(v);
+   double nrm = norm(v);
+   if (nrm == 0.0) return;
+   for (int i = 0; i < nv; i++) v[i] /= nrm;
+   V.push_back(v);
+   for (int j = 0; j < m_max; j++)
+   {
+      const std::vector<double> &vj = V[j];
+      // w = L vj
+      for (int i = 0; i < nv; i++)
+      {
+         double sum = 0.0;
+         for (int k = xadj[i]; k < xadj[i + 1]; k++) sum += ew[k] * (vj[i] - vj[adj[k]]);
+         w[i] = sum;
+      }
+      double a = 0.0;
+      for (int i = 0; i < nv; i++) a += w[i] * vj[i];
+      alpha.push_back(a);
+      // Orthogonalise against every vector so far, twice, and against the constant
+      for (int pass = 0; pass < 2; pass++)
+      {
+         for (size_t q = 0; q < V.size(); q++)
+         {
+            double dot = 0.0;
+            for (int i = 0; i < nv; i++) dot += w[i] * V[q][i];
+            for (int i = 0; i < nv; i++) w[i] -= dot * V[q][i];
+         }
+         no_mean(w);
+      }
+      nrm = norm(w);
+      if (nrm <= 1e-10 * scale || j == m_max - 1) break;
+      beta.push_back(nrm);
+      for (int i = 0; i < nv; i++) w[i] /= nrm;
+      V.push_back(w);
+   }
+   // The Ritz vector of the smallest Ritz value
+   const int m = static_cast<int>(alpha.size());
+   std::vector<double> d = alpha, e = beta, z;
+   if (!rp_tridiag_eig(d, e, z)) return;
+   int pick = 0;
+   for (int j = 1; j < m; j++)
+   {
+      if (d[j] < d[pick]) pick = j;
+   }
+   f.assign(nv, 0.0);
+   for (int j = 0; j < m; j++)
+   {
+      const double c = z[static_cast<size_t>(j) * m + pick];
+      for (int i = 0; i < nv; i++) f[i] += c * V[j][i];
+   }
+   // Fix the sign, so the order does not depend on the eigensolver's choice
+   int big = 0;
+   for (int i = 1; i < nv; i++)
+   {
+      if (fabs(f[i]) > fabs(f[big])) big = i;
+   }
+   if (f[big] < 0.0)
+   {
+      for (int i = 0; i < nv; i++) f[i] = -f[i];
+   }
+}
+
+// Splits the vertices of a small weighted graph into k groups of about equal weight with light
+// edges between them, by recursive spectral bisection: the vertices are ordered by rp_fiedler
+// and cut where the running weight passes the share of the first half of the groups, then each
+// side is split in the same way. vw are the vertex weights; the graph is symmetric (xadj, adj,
+// ew). Every group gets at least one vertex if there are at least k. part is 0 to k - 1
+void rp_spectral_parts(const std::vector<PetscInt64> &vw, const std::vector<int> &xadj, const std::vector<int> &adj, \
+               const std::vector<double> &ew, const int k, std::vector<int> &part)
+{
+   const int nv = static_cast<int>(vw.size());
+   part.assign(nv, 0);
+   struct Piece {
+      std::vector<int> verts;
+      int k, first;
+   };
+   std::vector<Piece> todo;
+   {
+      Piece all;
+      all.verts.resize(nv);
+      for (int i = 0; i < nv; i++) all.verts[i] = i;
+      all.k = k;
+      all.first = 0;
+      todo.push_back(std::move(all));
+   }
+   std::vector<int> pos(nv, -1);
+   while (!todo.empty())
+   {
+      Piece piece = std::move(todo.back());
+      todo.pop_back();
+      const int np = static_cast<int>(piece.verts.size());
+      if (piece.k <= 1)
+      {
+         for (int i = 0; i < np; i++) part[piece.verts[i]] = piece.first;
+         continue;
+      }
+      // No more vertices than groups: one each
+      if (np <= piece.k)
+      {
+         for (int i = 0; i < np; i++) part[piece.verts[i]] = piece.first + i;
+         continue;
+      }
+      // The graph of this piece
+      for (int i = 0; i < np; i++) pos[piece.verts[i]] = i;
+      std::vector<int> sx(np + 1, 0), sa;
+      std::vector<double> sw;
+      for (int i = 0; i < np; i++)
+      {
+         const int v = piece.verts[i];
+         for (int e = xadj[v]; e < xadj[v + 1]; e++)
+         {
+            if (pos[adj[e]] < 0) continue;
+            sa.push_back(pos[adj[e]]);
+            sw.push_back(ew[e]);
+         }
+         sx[i + 1] = static_cast<int>(sa.size());
+      }
+      for (int i = 0; i < np; i++) pos[piece.verts[i]] = -1;
+      std::vector<double> f;
+      rp_fiedler(np, sx, sa, sw, f);
+      std::vector<int> order(np);
+      for (int i = 0; i < np; i++) order[i] = i;
+      std::sort(order.begin(), order.end(), [&](const int a, const int b) { return f[a] != f[b] ? f[a] < f[b] : a < b; });
+      // Cut where the running weight reaches the share of the first k1 groups, leaving each
+      // side at least as many vertices as it has groups
+      const int k1 = piece.k / 2;
+      long double total = 0.0L, run = 0.0L;
+      for (int i = 0; i < np; i++) total += static_cast<long double>(vw[piece.verts[i]]);
+      const long double want = total * k1 / piece.k;
+      int n_left = 0;
+      while (n_left < np && run < want) run += static_cast<long double>(vw[piece.verts[order[n_left++]]]);
+      n_left = std::min(std::max(n_left, k1), np - (piece.k - k1));
+      Piece left, right;
+      left.k = k1;
+      left.first = piece.first;
+      right.k = piece.k - k1;
+      right.first = piece.first + k1;
+      for (int i = 0; i < n_left; i++) left.verts.push_back(piece.verts[order[i]]);
+      for (int i = n_left; i < np; i++) right.verts.push_back(piece.verts[order[i]]);
+      // Keep the vertices of each piece in increasing order, so the result does not depend on
+      // the order the pieces are split in
+      std::sort(left.verts.begin(), left.verts.end());
+      std::sort(right.verts.begin(), right.verts.end());
+      todo.push_back(std::move(left));
+      todo.push_back(std::move(right));
+   }
+}
+
+// The weight of the edges of a small symmetric graph between different groups (each edge once)
+// and the weight of the heaviest group over the average
+void rp_score_parts(const std::vector<PetscInt64> &vw, const std::vector<int> &xadj, const std::vector<int> &adj, \
+               const std::vector<double> &ew, const int k, const std::vector<int> &part, double &cut, double &imbalance)
+{
+   const int nv = static_cast<int>(vw.size());
+   std::vector<long double> w(k, 0.0L);
+   long double total = 0.0L, twice_cut = 0.0L, wmax = 0.0L;
+   for (int v = 0; v < nv; v++)
+   {
+      w[part[v]] += static_cast<long double>(vw[v]);
+      total += static_cast<long double>(vw[v]);
+      for (int e = xadj[v]; e < xadj[v + 1]; e++)
+      {
+         if (part[adj[e]] != part[v]) twice_cut += ew[e];
+      }
+   }
+   for (int g = 0; g < k; g++) wmax = std::max(wmax, w[g]);
+   cut = static_cast<double>(twice_cut / 2);
+   imbalance = total > 0 ? static_cast<double>(wmax * k / total) : 1.0;
+}
+
+// Improves a split of a small weighted graph into k groups by moving one vertex at a time to
+// the neighbouring group it is most joined to, if that lowers the cut, keeps every group
+// within tol of the average weight and does not empty a group. A few passes over the vertices
+// in order (each move sees the ones before it), so the result is deterministic
+void rp_refine_parts(const std::vector<PetscInt64> &vw, const std::vector<int> &xadj, const std::vector<int> &adj, \
+               const std::vector<double> &ew, const int k, const double tol, std::vector<int> &part)
+{
+   const int nv = static_cast<int>(vw.size());
+   if (k <= 1) return;
+   std::vector<long double> w(k, 0.0L);
+   std::vector<int> count(k, 0);
+   long double total = 0.0L;
+   for (int v = 0; v < nv; v++)
+   {
+      w[part[v]] += static_cast<long double>(vw[v]);
+      count[part[v]]++;
+      total += static_cast<long double>(vw[v]);
+   }
+   const long double limit = tol * total / k;
+   // The weight of the edges from one vertex to each group it touches
+   std::vector<double> conn(k, 0.0);
+   std::vector<int> touched;
+   for (int pass = 0; pass < 10; pass++)
+   {
+      int moved = 0;
+      for (int v = 0; v < nv; v++)
+      {
+         const int from = part[v];
+         if (count[from] <= 1) continue;
+         touched.clear();
+         for (int e = xadj[v]; e < xadj[v + 1]; e++)
+         {
+            const int g = part[adj[e]];
+            if (conn[g] == 0.0) touched.push_back(g);
+            conn[g] += ew[e];
+         }
+         int best = -1;
+         for (const int g : touched)
+         {
+            if (g == from || conn[g] <= conn[from]) continue;
+            if (w[g] + static_cast<long double>(vw[v]) > limit) continue;
+            if (best < 0 || conn[g] > conn[best] || (conn[g] == conn[best] && g < best)) best = g;
+         }
+         for (const int g : touched) conn[g] = 0.0;
+         if (best < 0) continue;
+         part[v] = best;
+         w[from] -= static_cast<long double>(vw[v]);
+         w[best] += static_cast<long double>(vw[v]);
+         count[from]--;
+         count[best]++;
+         moved++;
+      }
+      if (moved == 0) break;
+   }
+}
+
 // Step 1 on the host: the group (0 to n_groups - 1 on return) of each active rank
 // The rank graph has the non-zeros of each rank as vertex weights and the non-zeros between
 // two ranks (both directions summed) as edge weights
@@ -980,117 +1309,314 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
       };
 
       // ~~~~~~~~~~~~
-      // Step 1: the rank graph
-      // The non-zeros that point at each ghost, then at each neighbouring rank
-      // (the ghosts are sorted by global column, so each rank's ghosts are together)
+      // Step 1a: blocks of ranks
+      // With more than about rp_block_ranks ranks, the ranks are grouped into blocks on the rank
+      // graph (the non-zeros of each rank, and the non-zeros between each pair of ranks), and
+      // each block makes its share of the new groups from its own rows (step 1b). So nothing
+      // bigger than the rank graph is ever gathered on one rank
       // ~~~~~~~~~~~~
-      // Merging onto one rank needs only the non-zeros of each rank
-      std::vector<PetscInt64> rank_graph_send;
-      if (n > 0) rank_graph_send.push_back(my_nnz);
-      if (n > 0 && n_groups_max > 1)
-      {
-         intKokkosView ghost_count_d("rp_ghost_count", ng);
-         Int64KokkosView ghost_prefix_d("rp_ghost_prefix", ng + 1);
-         rp_rows_team_vector(n, avg_nnz, KOKKOS_LAMBDA(const KokkosTeamMemberType &t, const PetscInt v) {
-            Kokkos::parallel_for(Kokkos::ThreadVectorRange(t, ni[v], ni[v + 1]), [&](const PetscInt k) {
-               Kokkos::atomic_add(&ghost_count_d(nj[k]), 1);
-            });
-         });
-         Kokkos::parallel_scan(Kokkos::RangePolicy<>(exec, 0, ng), KOKKOS_LAMBDA(const PetscInt i, PetscInt64 &upd, const bool final) {
-            upd += ghost_count_d(i);
-            if (final) ghost_prefix_d(i + 1) = upd;
-         });
-         std::vector<PetscInt64> ghost_prefix(ng + 1, 0);
-         d2h_i64(ghost_prefix.data(), ghost_prefix_d, ng + 1);
-         ghost_prefix[0] = 0;
-         for (int q = 0; q < n_active; q++)
-         {
-            if (q == me) continue;
-            const PetscInt lo = std::lower_bound(acc.colmap, acc.colmap + ng, ranges[active[q]]) - acc.colmap;
-            const PetscInt hi = std::lower_bound(acc.colmap, acc.colmap + ng, ranges[active[q] + 1]) - acc.colmap;
-            if (hi > lo)
-            {
-               rank_graph_send.push_back(q);
-               rank_graph_send.push_back(ghost_prefix[hi] - ghost_prefix[lo]);
-            }
-         }
-      }
-
-      // Gather the rank graph on root, which groups the ranks
-      // The answer comes back as the number of groups, the group of each active rank and the
-      // non-zeros of each group
-      std::vector<PetscInt64> grouping(1 + n_active + n_groups_max, 0);
-      gather_on_root(rank_graph_send);
-      if (comm_rank == root)
-      {
-         // The symmetric graph, with both directions of each pair of ranks summed
-         std::vector<PetscInt64> vw(n_active);
-         std::vector<std::map<int, PetscInt64>> edges(n_active);
-         for (int p = 0; p < n_active; p++)
-         {
-            const int lo = displs[active[p]], hi = displs[active[p] + 1];
-            vw[p] = all[lo];
-            for (int k = lo + 1; k < hi; k += 2)
-            {
-               const int q = static_cast<int>(all[k]);
-               edges[p][q] += all[k + 1];
-               edges[q][p] += all[k + 1];
-            }
-         }
-         std::vector<PetscInt> xadj(n_active + 1, 0), adjncy;
-         std::vector<PetscInt64> ew;
-         for (int p = 0; p < n_active; p++)
-         {
-            for (const auto &e : edges[p])
-            {
-               adjncy.push_back(e.first);
-               ew.push_back(e.second);
-            }
-            xadj[p + 1] = static_cast<PetscInt>(adjncy.size());
-         }
-         std::vector<int> gp;
-         int n_groups_found;
-         rp_group_ranks(n_groups_max, exhaustive_max, vw, xadj, adjncy, ew, gp, n_groups_found);
-         // Number the groups that are used 0, 1, ... in the order of their labels
-         std::vector<int> relabel(n_groups_max + n_active, -1);
-         for (int p = 0; p < n_active; p++) relabel[gp[p]] = 0;
-         int n_used = 0;
-         for (size_t g = 0; g < relabel.size(); g++)
-         {
-            if (relabel[g] == 0) relabel[g] = n_used++;
-         }
-         grouping[0] = n_used;
-         for (int p = 0; p < n_active; p++)
-         {
-            grouping[1 + p] = relabel[gp[p]];
-            grouping[1 + n_active + relabel[gp[p]]] += vw[p];
-         }
-      }
-      PetscCallMPIAbort(comm, MPI_Bcast(grouping.data(), static_cast<PetscMPIInt>(grouping.size()), MPIU_INT64, root, comm));
-      const int G = static_cast<int>(grouping[0]);
+      const int G = n_groups_max;
       if (G >= (1 << 20)) SETERRABORT(comm, PETSC_ERR_SUP, "repartition_device_kokkos handles at most 2^20 groups");
-      // Every group holds at least one rank
-      if (G != n_groups_max) SETERRABORT(comm, PETSC_ERR_PLIB, "The device repartitioning left a group of ranks empty");
-      // The non-zeros of each group and their total
-      std::vector<PetscInt64> W(grouping.begin() + 1 + n_active, grouping.begin() + 1 + n_active + G);
-      PetscInt64 total = 0;
-      for (int g = 0; g < G; g++) total += W[g];
-      // A group may hold up to limit non-zeros
-      const PetscInt64 limit = static_cast<PetscInt64>(floor(imb_limit * static_cast<double>(total) / G));
-      const PetscInt64 avg_floor = total / G;
-      // The quality of the partition is reported with -info
-      if (total > 0)
-      {
-         const PetscInt64 wmax = *std::max_element(W.begin(), W.end());
-         PetscCallAbort(comm, PetscInfo(NULL, "Device repartitioner: %d ranks with rows into %d groups, imbalance after grouping the ranks %.4f\n", \
-                  n_active, G, static_cast<double>(wmax) * G / static_cast<double>(total)));
+      // The clumps of a rank are numbered from rp_clumps_max times its place among the active ranks
+      if (static_cast<PetscInt64>(n_active) * rp_clumps_max >= static_cast<PetscInt64>(std::numeric_limits<int>::max())) {
+         SETERRABORT(comm, PETSC_ERR_SUP, "repartition_device_kokkos: too many ranks for the clump numbering");
       }
+      const bool use_blocks = G > 1 && n_active > rp_block_ranks + rp_block_ranks / 2;
+      // The clumps a rank makes. A block has a budget of rp_clumps_per_group clumps for each of
+      // its groups (at most rp_block_clumps), shared between its ranks by their non-zeros, so
+      // the clump graph its leader splits stays about that big however many ranks the block
+      // has: a rank gets at least one clump and at most rp_clumps_max (or its rows). With one
+      // block (no rank graph, so no weights) every rank gets the same
+      auto clumps_of = [&](const PetscInt64 rank_nnz, const PetscInt rows, const PetscInt64 block_nnz, const int groups) {
+         const PetscInt64 budget = std::min<PetscInt64>(rp_block_clumps, static_cast<PetscInt64>(rp_clumps_per_group) * groups);
+         PetscInt64 c;
+         if (!use_blocks) c = (budget + n_active - 1) / n_active;
+         else if (block_nnz <= 0) c = 1;
+         // budget * rank_nnz / block_nnz, rounded up, without overflowing 64 bits
+         else c = static_cast<PetscInt64>(ceill(static_cast<long double>(budget) * static_cast<long double>(rank_nnz) / static_cast<long double>(block_nnz)));
+         c = std::max<PetscInt64>(c, use_blocks ? 1 : 2);
+         c = std::min<PetscInt64>(c, rp_clumps_max);
+         return static_cast<int>(std::min<PetscInt64>(c, rows));
+      };
+      // The block of each active rank, the number of groups each block makes and its non-zeros
+      std::vector<int> block_of(n_active, 0), block_groups(1, G);
+      std::vector<PetscInt64> block_nnz(1, 0);
+      int n_blocks = 1;
+      if (use_blocks)
+      {
+         // The non-zeros that point at each ghost, then at each neighbouring rank
+         // (the ghosts are sorted by global column, so each rank's ghosts are together)
+         std::vector<PetscInt64> rank_graph_send;
+         if (n > 0)
+         {
+            rank_graph_send.push_back(my_nnz);
+            intKokkosView ghost_count_d("rp_ghost_count", ng);
+            Int64KokkosView ghost_prefix_d("rp_ghost_prefix", ng + 1);
+            rp_rows_team_vector(n, avg_nnz, KOKKOS_LAMBDA(const KokkosTeamMemberType &t, const PetscInt v) {
+               Kokkos::parallel_for(Kokkos::ThreadVectorRange(t, ni[v], ni[v + 1]), [&](const PetscInt k) {
+                  Kokkos::atomic_add(&ghost_count_d(nj[k]), 1);
+               });
+            });
+            Kokkos::parallel_scan(Kokkos::RangePolicy<>(exec, 0, ng), KOKKOS_LAMBDA(const PetscInt i, PetscInt64 &upd, const bool final) {
+               upd += ghost_count_d(i);
+               if (final) ghost_prefix_d(i + 1) = upd;
+            });
+            std::vector<PetscInt64> ghost_prefix(ng + 1, 0);
+            d2h_i64(ghost_prefix.data(), ghost_prefix_d, ng + 1);
+            ghost_prefix[0] = 0;
+            for (int q = 0; q < n_active; q++)
+            {
+               if (q == me) continue;
+               const PetscInt lo = std::lower_bound(acc.colmap, acc.colmap + ng, ranges[active[q]]) - acc.colmap;
+               const PetscInt hi = std::lower_bound(acc.colmap, acc.colmap + ng, ranges[active[q] + 1]) - acc.colmap;
+               if (hi > lo)
+               {
+                  rank_graph_send.push_back(q);
+                  rank_graph_send.push_back(ghost_prefix[hi] - ghost_prefix[lo]);
+               }
+            }
+         }
+
+         // Gather the rank graph on root, which makes the blocks. The answer comes back as the
+         // number of blocks, the block of each active rank, and the groups and non-zeros of
+         // each block
+         std::vector<PetscInt64> blocking(1 + 3 * static_cast<size_t>(n_active), 0);
+         gather_on_root(rank_graph_send);
+         if (comm_rank == root)
+         {
+            // The symmetric graph, with both directions of each pair of ranks summed
+            std::vector<PetscInt64> vw(n_active);
+            std::vector<std::map<int, PetscInt64>> edges(n_active);
+            for (int p = 0; p < n_active; p++)
+            {
+               const int lo = displs[active[p]], hi = displs[active[p] + 1];
+               vw[p] = all[lo];
+               for (int k = lo + 1; k < hi; k += 2)
+               {
+                  const int q = static_cast<int>(all[k]);
+                  edges[p][q] += all[k + 1];
+                  edges[q][p] += all[k + 1];
+               }
+            }
+            std::vector<PetscInt> xadj(n_active + 1, 0), adjncy;
+            std::vector<PetscInt64> ew;
+            for (int p = 0; p < n_active; p++)
+            {
+               for (const auto &e : edges[p])
+               {
+                  adjncy.push_back(e.first);
+                  ew.push_back(e.second);
+               }
+               xadj[p + 1] = static_cast<PetscInt>(adjncy.size());
+            }
+            // About rp_block_ranks ranks in a block, but few enough blocks that each makes
+            // about rp_block_groups_min groups or more: when many ranks merge into few groups
+            // the blocks get bigger (and their ranks fewer clumps each, see clumps_of), so the
+            // groups are still made of clumps and not of whole ranks
+            int n_blocks_wanted = std::max(1, std::min((n_active + rp_block_ranks / 2) / rp_block_ranks, G / rp_block_groups_min));
+            // Unless that makes a block of very many ranks (more than rp_block_ranks_max ranks
+            // merging into a handful of groups): its leader would split a graph that grows with
+            // the ranks, alone. Then every block is one group, made of whole ranks on this
+            // graph, as before there were clumps
+            if (n_active / n_blocks_wanted > rp_block_ranks_max) n_blocks_wanted = G;
+            std::vector<int> gp;
+            int n_found;
+            rp_group_ranks(n_blocks_wanted, exhaustive_max, vw, xadj, adjncy, ew, gp, n_found);
+            // Number the blocks that are used 0, 1, ... in the order of their labels
+            std::vector<int> relabel(n_blocks_wanted + n_active, -1);
+            for (int p = 0; p < n_active; p++) relabel[gp[p]] = 0;
+            int n_used = 0;
+            for (size_t b = 0; b < relabel.size(); b++)
+            {
+               if (relabel[b] == 0) relabel[b] = n_used++;
+            }
+            std::vector<int> blk(n_active), members(n_used, 0);
+            std::vector<PetscInt64> wb(n_used, 0);
+            PetscInt64 wtot = 0;
+            for (int p = 0; p < n_active; p++)
+            {
+               blk[p] = relabel[gp[p]];
+               wb[blk[p]] += vw[p];
+               members[blk[p]]++;
+               wtot += vw[p];
+            }
+            // The groups of each block: its share of the non-zeros, rounded so they add up to G
+            // (largest remainders first), at least one
+            std::vector<PetscInt64> gb(n_used, 1);
+            std::vector<long double> share(n_used, 0.0L);
+            PetscInt64 g_sum = 0;
+            for (int b = 0; b < n_used; b++)
+            {
+               share[b] = wtot > 0 ? static_cast<long double>(G) * static_cast<long double>(wb[b]) / static_cast<long double>(wtot) : 1.0L;
+               gb[b] = std::max<PetscInt64>(1, static_cast<PetscInt64>(share[b]));
+               g_sum += gb[b];
+            }
+            // Give or take a group where the count is furthest from the share
+            {
+               while (g_sum != G)
+               {
+                  int pick = -1;
+                  for (int b = 0; b < n_used; b++)
+                  {
+                     if (g_sum > G && gb[b] <= 1) continue;
+                     const long double rem = share[b] - static_cast<long double>(gb[b]);
+                     if (pick < 0 || (g_sum < G ? rem > share[pick] - static_cast<long double>(gb[pick]) : rem < share[pick] - static_cast<long double>(gb[pick]))) pick = b;
+                  }
+                  if (pick < 0) SETERRABORT(PETSC_COMM_SELF, PETSC_ERR_PLIB, "Device repartitioner: the blocks cannot make the groups asked for");
+                  gb[pick] += g_sum < G ? 1 : -1;
+                  g_sum += g_sum < G ? 1 : -1;
+               }
+            }
+            // No block can make more groups than it has clumps. The clumps of a block depend
+            // on its number of groups (its budget), and every rank works out its own from the
+            // groups broadcast below, so the check has to use the same numbers: the clumps of
+            // block b if it made g groups. It runs before the ranks move between the blocks,
+            // so that the moves aim at the groups each block really makes, and again after
+            auto enforce_clumps = [&]() {
+               std::vector<std::vector<int>> members_of(n_used);
+               for (int p = 0; p < n_active; p++) members_of[blk[p]].push_back(p);
+               auto clumps_at = [&](const int b, const PetscInt64 g) {
+                  PetscInt64 c = 0;
+                  for (const int p : members_of[b]) c += clumps_of(vw[p], ranges[active[p] + 1] - ranges[active[p]], wb[b], static_cast<int>(g));
+                  return c;
+               };
+               // Each block's share of the groups, from its non-zeros as they are now
+               for (int b = 0; b < n_used; b++)
+               {
+                  share[b] = wtot > 0 ? static_cast<long double>(G) * static_cast<long double>(wb[b]) / static_cast<long double>(wtot) : 1.0L;
+               }
+               // Take groups from a block until it has the clumps for them (it has at least
+               // one clump for each of its ranks, so this stops)
+               for (int b = 0; b < n_used; b++)
+               {
+                  while (gb[b] > 1 && gb[b] > clumps_at(b, gb[b]))
+                  {
+                     gb[b]--;
+                     g_sum--;
+                  }
+               }
+               // And give them to the blocks that can make one more, where the count is
+               // furthest below the share (more groups never means fewer clumps)
+               while (g_sum < G)
+               {
+                  int pick = -1;
+                  for (int b = 0; b < n_used; b++)
+                  {
+                     if (gb[b] + 1 > clumps_at(b, gb[b] + 1)) continue;
+                     const long double rem = share[b] - static_cast<long double>(gb[b]);
+                     if (pick < 0 || rem > share[pick] - static_cast<long double>(gb[pick])) pick = b;
+                  }
+                  if (pick < 0) SETERRABORT(PETSC_COMM_SELF, PETSC_ERR_PLIB, "Device repartitioner: the blocks cannot make the groups asked for");
+                  gb[pick]++;
+                  g_sum++;
+               }
+            };
+            enforce_clumps();
+            // A block now holds a whole number of groups, but its non-zeros are not that many
+            // times the average group: its groups would all start too heavy or too light. So
+            // ranks move between neighbouring blocks, from a block over its target (its groups
+            // times the average group) to one that is less over, while that brings the two
+            // closer to their targets. A few passes over the ranks in order
+            if (wtot > 0)
+            {
+               std::vector<long double> dev(n_used);
+               std::vector<std::pair<int, PetscInt64>> joins;
+               for (int b = 0; b < n_used; b++) dev[b] = static_cast<long double>(wb[b]) - static_cast<long double>(wtot) * static_cast<long double>(gb[b]) / G;
+               for (int pass = 0; pass < 20; pass++)
+               {
+                  int moved = 0;
+                  for (int p = 0; p < n_active; p++)
+                  {
+                     const int from = blk[p];
+                     if (members[from] <= 1 || dev[from] <= 0.0L) continue;
+                     const long double w = static_cast<long double>(vw[p]);
+                     // The weight of this rank's edges into each neighbouring block, in one scan
+                     // (a rank touches few blocks)
+                     joins.clear();
+                     for (PetscInt e = xadj[p]; e < xadj[p + 1]; e++)
+                     {
+                        const int to = blk[adjncy[e]];
+                        if (to == from) continue;
+                        size_t at = 0;
+                        while (at < joins.size() && joins[at].first != to) at++;
+                        if (at == joins.size()) joins.push_back({to, 0});
+                        joins[at].second += ew[e];
+                     }
+                     // The neighbouring block that gains most, then the one this rank is most joined to
+                     int best = -1;
+                     long double best_gain = 0.0L;
+                     PetscInt64 best_join = 0;
+                     for (const auto &jn : joins)
+                     {
+                        const int to = jn.first;
+                        // The drop in the sum of the squared distances from the targets
+                        const long double gain = 2.0L * w * (dev[from] - dev[to] - w);
+                        if (gain <= 0.0L) continue;
+                        const PetscInt64 join = jn.second;
+                        if (best < 0 || gain > best_gain || (gain == best_gain && (join > best_join || (join == best_join && to < best))))
+                        {
+                           best = to;
+                           best_gain = gain;
+                           best_join = join;
+                        }
+                     }
+                     if (best < 0) continue;
+                     blk[p] = best;
+                     dev[from] -= w;
+                     dev[best] += w;
+                     wb[from] -= vw[p];
+                     wb[best] += vw[p];
+                     members[from]--;
+                     members[best]++;
+                     moved++;
+                  }
+                  if (moved == 0) break;
+               }
+            }
+            // The moves change the blocks, so check again with the blocks as they are now
+            // (this rarely changes anything)
+            enforce_clumps();
+            blocking[0] = n_used;
+            for (int p = 0; p < n_active; p++) blocking[1 + p] = blk[p];
+            for (int b = 0; b < n_used; b++)
+            {
+               blocking[1 + n_active + b] = gb[b];
+               blocking[1 + 2 * static_cast<size_t>(n_active) + b] = wb[b];
+            }
+         }
+         PetscCallMPIAbort(comm, MPI_Bcast(blocking.data(), static_cast<PetscMPIInt>(blocking.size()), MPIU_INT64, root, comm));
+         n_blocks = static_cast<int>(blocking[0]);
+         block_groups.resize(n_blocks);
+         block_nnz.resize(n_blocks);
+         for (int p = 0; p < n_active; p++) block_of[p] = static_cast<int>(blocking[1 + p]);
+         for (int b = 0; b < n_blocks; b++)
+         {
+            block_groups[b] = static_cast<int>(blocking[1 + n_active + b]);
+            block_nnz[b] = blocking[1 + 2 * static_cast<size_t>(n_active) + b];
+         }
+      }
+      // The first group of each block, the rank that leads it (its first rank) and, for each
+      // group, that leader: the rank that answers for the group in the sweeps
+      std::vector<int> group_first(n_blocks + 1, 0);
+      for (int b = 0; b < n_blocks; b++) group_first[b + 1] = group_first[b] + block_groups[b];
+      if (group_first[n_blocks] != G) SETERRABORT(comm, PETSC_ERR_PLIB, "The device repartitioning made the wrong number of groups");
+      std::vector<PetscMPIInt> leader(n_blocks, -1), owner(G, -1);
+      bool any_split = false;
+      for (int p = n_active - 1; p >= 0; p--) leader[block_of[p]] = active[p];
+      for (int b = 0; b < n_blocks; b++)
+      {
+         if (leader[b] < 0) SETERRABORT(comm, PETSC_ERR_PLIB, "The device repartitioning left a block of ranks empty");
+         for (int g = group_first[b]; g < group_first[b + 1]; g++) owner[g] = leader[b];
+         any_split = any_split || block_groups[b] > 1;
+      }
+      const int my_block = me >= 0 ? block_of[me] : -1;
+      const int my_groups = me >= 0 ? block_groups[my_block] : 0;
 
       // ~~~~~~~~~~~~
       // The group of every row (the ghosts after the local rows)
       // ~~~~~~~~~~~~
       intKokkosView lab_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_lab"), ntot);
-      Kokkos::deep_copy(exec, lab_d, me >= 0 ? static_cast<int>(grouping[1 + me]) : 0);
+      Kokkos::deep_copy(exec, lab_d, me >= 0 ? group_first[my_block] : 0);
 
       // Sends the first n entries of data (in units of unit) to the ghosts after them
       auto halo_forward = [&](MPI_Datatype unit, int *data, const int ints_per_row) {
@@ -1100,6 +1626,420 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
          PetscCallAbort(comm, PetscSFBcastEnd(sf, unit, data, data + static_cast<PetscInt64>(n) * ints_per_row, MPI_REPLACE));
          PetscCallAbort(comm, sf_sync_after_end_kokkos());
       };
+
+      // ~~~~~~~~~~~~
+      // Step 1b: the groups of each block, made of clumps of rows
+      // In a block that makes more than one group:
+      //  1. each rank grows its clumps from seeds spread through its rows: a row joins the
+      //     clump of a neighbouring local row, one layer a pass. With very many rows in a
+      //     clump, small clumps are grown first and the clumps over those (see small_rows),
+      //     which bounds the passes. Whatever is left after the passes allowed joins the seed
+      //     nearest in the numbering. Where clumps meet, the lower one wins, so the result
+      //     does not depend on the threads
+      //  2. each rank counts the non-zeros of each clump and those between its clumps and
+      //     the clumps of its block, and sends them to the block's leader
+      //  3. the leader splits the clump graph into the block's groups (rp_spectral_parts)
+      //     and sends each clump's group back
+      // In a block that makes one group the rows already have it
+      // ~~~~~~~~~~~~
+      const double time_clumps = MPI_Wtime();
+      double time_grown = time_clumps, time_graph = time_clumps;
+      int grow_passes[2] = {0, 0};
+      // The clumps this rank makes
+      int nl = 0;
+      if (any_split)
+      {
+         // The clump (numbered over all the ranks) of every row and ghost
+         intKokkosView clump_d;
+         const int clump_base = me >= 0 ? me * rp_clumps_max : 0;
+         nl = (n > 0 && my_groups > 1) ? clumps_of(my_nnz, n, block_nnz[my_block], my_groups) : 0;
+         // With one clump every row is in it: nothing to grow
+         if (nl > 1)
+         {
+            const double avg_local = static_cast<double>(acc.nnz_local) / n;
+            // The rows of a small clump, and the small clumps (one for each run of that many rows).
+            // A small clump has to be much bigger than the reach of one row's entries: a pass
+            // takes every row one entry away, so small clumps of about a row's entries end up
+            // woven through each other, and so do the clumps made of them (seen on LUMI: three
+            // times the cut). If the clumps are not much bigger than that again, they grow
+            // straight over the rows (a small clump is then one row, and is not stored)
+            const PetscInt small_wanted = std::max<PetscInt>(rp_small_rows_min, static_cast<PetscInt>(rp_small_stencils * avg_nnz));
+            const PetscInt small_rows = (n / nl) / small_wanted >= rp_small_per_clump ? small_wanted : 1;
+            const bool direct = small_rows == 1;
+            const PetscInt ns_long = (n + small_rows - 1) / small_rows;
+            if (ns_long >= static_cast<PetscInt>(std::numeric_limits<int>::max())) SETERRABORT(comm, PETSC_ERR_SUP, "repartition_device_kokkos: too many small clumps on a rank");
+            const int ns = static_cast<int>(ns_long);
+            // The small clumps in a clump
+            const int per_clump = ns / nl;
+
+            // Growing: lab is the clump of each vertex (RP_NO_CLUMP if none yet), next collects
+            // the clumps that reach an unreached vertex this pass (the lowest wins) and fresh
+            // marks the vertices reached in the last pass. Only those push their clump on, and
+            // only unreached rows look for one, so a pass reads the entries of the rows at
+            // and beyond the front, not every entry
+            // The small clump of each row: the seed of run j is the row in its middle
+            intKokkosView small_d;
+            if (!direct)
+            {
+               small_d = intKokkosView(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_small"), n);
+               intKokkosView small_next_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_small_next"), n);
+               CharKokkosView small_fresh_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_small_fresh"), n);
+               Kokkos::parallel_for(Kokkos::RangePolicy<>(exec, 0, n), KOKKOS_LAMBDA(const PetscInt v) {
+                  const PetscInt run = v / small_rows;
+                  const PetscInt mid = run * small_rows + small_rows / 2;
+                  const PetscInt seed = mid < n ? mid : n - 1;
+                  small_d(v) = v == seed ? static_cast<int>(run) : RP_NO_CLUMP;
+                  small_next_d(v) = RP_NO_CLUMP;
+                  small_fresh_d(v) = v == seed ? 1 : 0;
+               });
+               // One seed in every run
+               PetscInt64 left = static_cast<PetscInt64>(n) - ns;
+               while (left > 0 && grow_passes[0] < rp_grow_small)
+               {
+                  rp_rows_team_vector(n, avg_local, KOKKOS_LAMBDA(const KokkosTeamMemberType &t, const PetscInt v) {
+                     const int cv = small_d(v);
+                     if (cv != RP_NO_CLUMP && !small_fresh_d(v)) return;
+                     Kokkos::parallel_for(Kokkos::ThreadVectorRange(t, li[v], li[v + 1]), [&](const PetscInt k) {
+                        const PetscInt u = lj[k];
+                        const int cu = small_d(u);
+                        if (cv != RP_NO_CLUMP)
+                        {
+                           if (cu == RP_NO_CLUMP) Kokkos::atomic_min(&small_next_d(u), cv);
+                        }
+                        else if (cu != RP_NO_CLUMP) Kokkos::atomic_min(&small_next_d(v), cu);
+                     });
+                  });
+                  PetscInt64 reached = 0;
+                  Kokkos::parallel_reduce(Kokkos::RangePolicy<>(exec, 0, n), KOKKOS_LAMBDA(const PetscInt v, PetscInt64 &sum) {
+                     char fresh = 0;
+                     if (small_d(v) == RP_NO_CLUMP && small_next_d(v) != RP_NO_CLUMP)
+                     {
+                        small_d(v) = small_next_d(v);
+                        fresh = 1;
+                        sum++;
+                     }
+                     small_fresh_d(v) = fresh;
+                  }, reached);
+                  grow_passes[0]++;
+                  if (reached == 0) break;
+                  left -= reached;
+               }
+               // Whatever was not reached joins the seed of its own run
+               Kokkos::parallel_for(Kokkos::RangePolicy<>(exec, 0, n), KOKKOS_LAMBDA(const PetscInt v) {
+                  if (small_d(v) == RP_NO_CLUMP) small_d(v) = static_cast<int>(v / small_rows);
+               });
+            }
+
+            // The clump of each small clump: the seed of clump c is the small clump in the middle
+            // of the c-th run of per_clump small clumps
+            intKokkosView large_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_large"), ns);
+            {
+               intKokkosView large_next_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_large_next"), ns);
+               CharKokkosView large_fresh_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_large_fresh"), ns);
+               Kokkos::parallel_for(Kokkos::RangePolicy<>(exec, 0, ns), KOKKOS_LAMBDA(const int j) {
+                  const bool seed = j % per_clump == per_clump / 2 && j / per_clump < nl;
+                  large_d(j) = seed ? j / per_clump : RP_NO_CLUMP;
+                  large_next_d(j) = RP_NO_CLUMP;
+                  large_fresh_d(j) = seed ? 1 : 0;
+               });
+               PetscInt64 left = static_cast<PetscInt64>(ns) - nl;
+               while (left > 0 && grow_passes[1] < rp_grow_large)
+               {
+                  rp_rows_team_vector(n, avg_local, KOKKOS_LAMBDA(const KokkosTeamMemberType &t, const PetscInt v) {
+                     const int sv = direct ? static_cast<int>(v) : small_d(v);
+                     const int cv = large_d(sv);
+                     if (cv != RP_NO_CLUMP && !large_fresh_d(sv)) return;
+                     Kokkos::parallel_for(Kokkos::ThreadVectorRange(t, li[v], li[v + 1]), [&](const PetscInt k) {
+                        const int su = direct ? static_cast<int>(lj[k]) : small_d(lj[k]);
+                        if (su == sv) return;
+                        const int cu = large_d(su);
+                        if (cv != RP_NO_CLUMP)
+                        {
+                           if (cu == RP_NO_CLUMP) Kokkos::atomic_min(&large_next_d(su), cv);
+                        }
+                        else if (cu != RP_NO_CLUMP) Kokkos::atomic_min(&large_next_d(sv), cu);
+                     });
+                  });
+                  PetscInt64 reached = 0;
+                  Kokkos::parallel_reduce(Kokkos::RangePolicy<>(exec, 0, ns), KOKKOS_LAMBDA(const int j, PetscInt64 &sum) {
+                     char fresh = 0;
+                     if (large_d(j) == RP_NO_CLUMP && large_next_d(j) != RP_NO_CLUMP)
+                     {
+                        large_d(j) = large_next_d(j);
+                        fresh = 1;
+                        sum++;
+                     }
+                     large_fresh_d(j) = fresh;
+                  }, reached);
+                  grow_passes[1]++;
+                  if (reached == 0) break;
+                  left -= reached;
+               }
+            }
+            // The work views of the growth are freed by now, before the clumps of the rows
+            // and ghosts are allocated
+            clump_d = intKokkosView(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_clump"), ntot);
+            Kokkos::parallel_for(Kokkos::RangePolicy<>(exec, 0, ntot), KOKKOS_LAMBDA(const PetscInt v) {
+               if (v >= n)
+               {
+                  clump_d(v) = clump_base;
+                  return;
+               }
+               const int j = direct ? static_cast<int>(v) : small_d(v);
+               int c = large_d(j);
+               if (c == RP_NO_CLUMP) c = j / per_clump < nl ? j / per_clump : nl - 1;
+               clump_d(v) = clump_base + c;
+            });
+         }
+         else
+         {
+            clump_d = intKokkosView(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_clump"), ntot);
+            Kokkos::deep_copy(exec, clump_d, clump_base);
+         }
+         halo_forward(MPI_INT, clump_d.data(), 1);
+         exec.fence();
+         time_grown = MPI_Wtime();
+
+         // The clump graph of this rank: the non-zeros of each clump, the non-zeros from each
+         // clump to each other clump of this rank, and to each clump of another rank of the block
+         std::vector<PetscInt64> records, replies;
+         if (nl > 0)
+         {
+            // Number the ghost clumps of our block 0, 1, ... in increasing order (-1 for a
+            // ghost of another block), on the device: a slot for every clump a rank of the
+            // block could have, marked if one of our ghosts is in it, then counted
+            std::vector<int> block_pos(n_active, -1), block_ranks;
+            for (int p = 0; p < n_active; p++)
+            {
+               if (block_of[p] != my_block) continue;
+               block_pos[p] = static_cast<int>(block_ranks.size());
+               block_ranks.push_back(p);
+            }
+            const size_t n_slots = block_ranks.size() * static_cast<size_t>(rp_clumps_max);
+            if (n_slots >= static_cast<size_t>(std::numeric_limits<int>::max())) SETERRABORT(comm, PETSC_ERR_SUP, "repartition_device_kokkos: too many ranks in a block");
+            intKokkosView block_pos_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_block_pos"), n_active);
+            h2d_int(block_pos_d, block_pos.data(), n_active);
+            intKokkosView slot_mark_d("rp_slot_mark", n_slots), slot_index_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_slot_index"), n_slots);
+            Kokkos::parallel_for(Kokkos::RangePolicy<>(exec, 0, ng), KOKKOS_LAMBDA(const PetscInt g) {
+               const int id = clump_d(n + g);
+               const int pos = block_pos_d(id / rp_clumps_max);
+               // Every writer writes the same value
+               if (pos >= 0) slot_mark_d(pos * rp_clumps_max + id % rp_clumps_max) = 1;
+            });
+            int n_near = 0;
+            Kokkos::parallel_scan(Kokkos::RangePolicy<>(exec, 0, static_cast<int>(n_slots)), KOKKOS_LAMBDA(const int i, int &upd, const bool final) {
+               if (final) slot_index_d(i) = slot_mark_d(i) ? upd : -1;
+               upd += slot_mark_d(i);
+            }, n_near);
+            intKokkosView ghost_index_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_ghost_index"), ng);
+            Kokkos::parallel_for(Kokkos::RangePolicy<>(exec, 0, ng), KOKKOS_LAMBDA(const PetscInt g) {
+               const int id = clump_d(n + g);
+               const int pos = block_pos_d(id / rp_clumps_max);
+               ghost_index_d(g) = pos >= 0 ? slot_index_d(pos * rp_clumps_max + id % rp_clumps_max) : -1;
+            });
+            // The clumps that were marked, in order, on the host
+            std::vector<int> slot_index(n_slots), near(n_near);
+            if (n_slots > 0)
+            {
+               Kokkos::deep_copy(Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(slot_index.data(), n_slots), slot_index_d);
+               PetscCallAbort(comm, PetscLogGpuToCpu(n_slots * sizeof(int)));
+            }
+            for (size_t i = 0; i < n_slots; i++)
+            {
+               if (slot_index[i] >= 0) near[slot_index[i]] = block_ranks[i / rp_clumps_max] * rp_clumps_max + static_cast<int>(i % rp_clumps_max);
+            }
+            const size_t n_graph = static_cast<size_t>(nl) * (1 + static_cast<size_t>(nl) + n_near);
+            if (n_graph >= static_cast<size_t>(std::numeric_limits<int>::max())) SETERRABORT(comm, PETSC_ERR_SUP, "repartition_device_kokkos: the clump graph of a rank is too big");
+            Int64KokkosView graph_d("rp_clump_graph", n_graph);
+            const int off_local = nl, off_near = nl + nl * nl;
+            rp_rows_scratch_sum(n, graph_d, KOKKOS_LAMBDA(const PetscInt v, const RpAdder &add) {
+               const int c = clump_d(v) - clump_base;
+               add(c, (li[v + 1] - li[v]) + (ni[v + 1] - ni[v]));
+               for (PetscInt k = li[v]; k < li[v + 1]; k++)
+               {
+                  const int c2 = clump_d(lj[k]) - clump_base;
+                  if (c2 != c) add(off_local + c * nl + c2, 1);
+               }
+               for (PetscInt k = ni[v]; k < ni[v + 1]; k++)
+               {
+                  const int gi = ghost_index_d(nj[k]);
+                  if (gi >= 0) add(off_near + c * n_near + gi, 1);
+               }
+            });
+            std::vector<PetscInt64> graph(n_graph, 0);
+            d2h_i64(graph.data(), graph_d, n_graph);
+            // A record is the block, then a clump, its non-zeros and -1, or two clumps and the
+            // non-zeros from the first to the second. The clumps first, in order
+            for (int c = 0; c < nl; c++)
+            {
+               const PetscInt64 rec4[4] = {my_block, clump_base + c, graph[c], -1};
+               records.insert(records.end(), rec4, rec4 + 4);
+            }
+            for (int c = 0; c < nl; c++)
+            {
+               for (int c2 = 0; c2 < nl; c2++)
+               {
+                  const PetscInt64 count = graph[off_local + static_cast<size_t>(c) * nl + c2];
+                  if (count == 0) continue;
+                  const PetscInt64 rec4[4] = {my_block, clump_base + c, clump_base + c2, count};
+                  records.insert(records.end(), rec4, rec4 + 4);
+               }
+               for (int gi = 0; gi < n_near; gi++)
+               {
+                  const PetscInt64 count = graph[off_near + static_cast<size_t>(c) * n_near + gi];
+                  if (count == 0) continue;
+                  const PetscInt64 rec4[4] = {my_block, clump_base + c, near[gi], count};
+                  records.insert(records.end(), rec4, rec4 + 4);
+               }
+            }
+         }
+         time_graph = MPI_Wtime();
+         // The leader of each block splits its clump graph; a clump's record comes back as its group
+         rp_owner_exchange(comm, leader, 3, 1, records, replies, \
+                  [&](const int b, const int n_rec, const PetscMPIInt *, const PetscInt64 *const *data, PetscInt64 *const *out) {
+            // The clumps in increasing number
+            std::vector<std::pair<PetscInt64, int>> verts;
+            for (int i = 0; i < n_rec; i++)
+            {
+               out[i][0] = 0;
+               if (data[i][2] < 0) verts.push_back({data[i][0], i});
+            }
+            std::sort(verts.begin(), verts.end());
+            const int nv = static_cast<int>(verts.size());
+            auto find = [&](const PetscInt64 id) {
+               const auto it = std::lower_bound(verts.begin(), verts.end(), std::make_pair(id, -1));
+               return (it != verts.end() && it->first == id) ? static_cast<int>(it - verts.begin()) : -1;
+            };
+            std::vector<PetscInt64> vw(nv);
+            for (int v = 0; v < nv; v++) vw[v] = data[verts[v].second][1];
+            // The symmetric graph: both directions of each pair of clumps summed
+            struct Edge {
+               int a, b;
+               double w;
+            };
+            std::vector<Edge> edges;
+            for (int i = 0; i < n_rec; i++)
+            {
+               if (data[i][2] < 0) continue;
+               const int a = find(data[i][0]), c = find(data[i][1]);
+               if (a < 0 || c < 0 || a == c) continue;
+               edges.push_back({a, c, static_cast<double>(data[i][2])});
+               edges.push_back({c, a, static_cast<double>(data[i][2])});
+            }
+            std::sort(edges.begin(), edges.end(), [](const Edge &x, const Edge &y) { return x.a != y.a ? x.a < y.a : x.b < y.b; });
+            std::vector<int> xadj(nv + 1, 0), adj;
+            std::vector<double> ew;
+            for (size_t e = 0; e < edges.size(); e++)
+            {
+               if (e > 0 && edges[e].a == edges[e - 1].a && edges[e].b == edges[e - 1].b) ew.back() += edges[e].w;
+               else
+               {
+                  adj.push_back(edges[e].b);
+                  ew.push_back(edges[e].w);
+                  xadj[edges[e].a + 1]++;
+               }
+            }
+            for (int v = 0; v < nv; v++) xadj[v + 1] += xadj[v];
+            const int kb = block_groups[b];
+            std::vector<int> part;
+            rp_spectral_parts(vw, xadj, adj, ew, kb, part);
+            rp_refine_parts(vw, xadj, adj, ew, kb, 1.03, part);
+            // The other candidate: groups of whole ranks, which on a level whose entries do
+            // not reach far can have a lower cut than anything made of clumps. Kept if its cut
+            // is lower and its groups are within 10% of the average (the flow evens them out)
+            {
+               // The ranks of the block in increasing order, and the rank graph
+               std::vector<int> rank_of(nv), ranks_here;
+               for (int v = 0; v < nv; v++) rank_of[v] = static_cast<int>(verts[v].first / rp_clumps_max);
+               ranks_here = rank_of;
+               std::sort(ranks_here.begin(), ranks_here.end());
+               ranks_here.erase(std::unique(ranks_here.begin(), ranks_here.end()), ranks_here.end());
+               const int nr = static_cast<int>(ranks_here.size());
+               if (nr >= kb)
+               {
+                  for (int v = 0; v < nv; v++) rank_of[v] = static_cast<int>(std::lower_bound(ranks_here.begin(), ranks_here.end(), rank_of[v]) - ranks_here.begin());
+                  std::vector<PetscInt64> rw(nr, 0);
+                  std::vector<std::map<int, PetscInt64>> redges(nr);
+                  for (int v = 0; v < nv; v++)
+                  {
+                     rw[rank_of[v]] += vw[v];
+                     for (int e = xadj[v]; e < xadj[v + 1]; e++)
+                     {
+                        // Each direction holds the sum of both, so count one of them
+                        if (rank_of[adj[e]] > rank_of[v])
+                        {
+                           redges[rank_of[v]][rank_of[adj[e]]] += static_cast<PetscInt64>(ew[e]);
+                           redges[rank_of[adj[e]]][rank_of[v]] += static_cast<PetscInt64>(ew[e]);
+                        }
+                     }
+                  }
+                  std::vector<PetscInt> rxadj(nr + 1, 0), radj;
+                  std::vector<PetscInt64> rew;
+                  for (int p = 0; p < nr; p++)
+                  {
+                     for (const auto &e : redges[p])
+                     {
+                        radj.push_back(e.first);
+                        rew.push_back(e.second);
+                     }
+                     rxadj[p + 1] = static_cast<PetscInt>(radj.size());
+                  }
+                  std::vector<int> gp;
+                  int n_found = 0;
+                  rp_group_ranks(kb, exhaustive_max, rw, rxadj, radj, rew, gp, n_found);
+                  if (n_found == kb)
+                  {
+                     std::vector<int> whole(nv);
+                     for (int v = 0; v < nv; v++) whole[v] = gp[rank_of[v]];
+                     double cut_clumps, imb_clumps, cut_whole, imb_whole;
+                     rp_score_parts(vw, xadj, adj, ew, kb, part, cut_clumps, imb_clumps);
+                     rp_score_parts(vw, xadj, adj, ew, kb, whole, cut_whole, imb_whole);
+                     if (cut_whole < cut_clumps && imb_whole <= 1.1) part = whole;
+                  }
+               }
+            }
+            for (int v = 0; v < nv; v++) out[verts[v].second][0] = group_first[b] + part[v];
+         });
+         if (nl > 0)
+         {
+            // Our clumps' records came first
+            std::vector<int> clump_group(nl);
+            for (int c = 0; c < nl; c++) clump_group[c] = static_cast<int>(replies[c]);
+            intKokkosView clump_group_d(Kokkos::view_alloc(Kokkos::WithoutInitializing, "rp_clump_group"), nl);
+            h2d_int(clump_group_d, clump_group.data(), nl);
+            Kokkos::parallel_for(Kokkos::RangePolicy<>(exec, 0, n), KOKKOS_LAMBDA(const PetscInt v) {
+               lab_d(v) = clump_group_d(clump_d(v) - clump_base);
+            });
+         }
+      }
+
+      // The non-zeros of each group and their total
+      std::vector<PetscInt64> W(G, 0);
+      {
+         std::vector<PetscInt64> w_loc(G, 0);
+         if (n > 0)
+         {
+            Int64KokkosView w_loc_d("rp_w_loc", G);
+            rp_rows_scratch_sum(n, w_loc_d, KOKKOS_LAMBDA(const PetscInt v, const RpAdder &add) {
+               add(lab_d(v), (li[v + 1] - li[v]) + (ni[v + 1] - ni[v]));
+            });
+            d2h_i64(w_loc.data(), w_loc_d, G);
+         }
+         PetscCallMPIAbort(comm, MPI_Allreduce(w_loc.data(), W.data(), G, MPIU_INT64, MPI_SUM, comm));
+      }
+      PetscInt64 total = 0;
+      for (int g = 0; g < G; g++) total += W[g];
+      // A group may hold up to limit non-zeros
+      const PetscInt64 limit = static_cast<PetscInt64>(floor(imb_limit * static_cast<double>(total) / G));
+      const PetscInt64 avg_floor = total / G;
+      // The quality of the partition is reported with -info
+      if (total > 0)
+      {
+         const PetscInt64 wmax = *std::max_element(W.begin(), W.end());
+         PetscCallAbort(comm, PetscInfo(NULL, "Device repartitioner: %d ranks with rows into %d groups in %d blocks (%d clumps and %d and %d passes on this rank), imbalance after grouping the clumps %.4f, %.4f s (growing %.4f, clump graph %.4f, split %.4f)\n", \
+                  n_active, G, n_blocks, nl, grow_passes[0], grow_passes[1], static_cast<double>(wmax) * G / static_cast<double>(total), MPI_Wtime() - time_clumps, \
+                  time_grown - time_clumps, time_graph - time_grown, MPI_Wtime() - time_graph));
+      }
 
       // The best partition seen and its score
       PetscInt64 best_cut = -1;
@@ -1241,17 +2181,15 @@ PETSC_INTERN void repartition_device_kokkos(Mat *input_mat, const PetscInt new_s
          // in increasing rank, or decreasing on odd sweeps so no rank always gets the room first.
          // A rank's share is the room minus what the ranks ahead of it offer (not what they end up
          // taking, which would need another round), so a shared bucket can be left part empty.
-         // This is worked out by an owner rank for each group (the first rank in it) from the
+         // This is worked out by an owner rank for each group (the leader of its block) from the
          // offers sent to it (rp_owner_exchange), so it never needs a reduction over all groups
-         std::vector<PetscMPIInt> owner(G, -1);
-         for (int p = n_active - 1; p >= 0; p--) owner[grouping[1 + p]] = active[p];
          // The ranks with a record for a group in turn order
          auto in_turn = [](const int n_c, const bool rev, const int i) { return rev ? n_c - 1 - i : i; };
          std::vector<PetscInt64> records, replies;
 
          // ~~~~~~~~~~~~
          // Step 2, the flow: before the sweeps, even out the group weights, which step 1 (whole
-         // ranks) can leave far apart: the sweeps only move a boundary layer of rows each, so on big levels
+         // clumps, or whole ranks) can leave apart: the sweeps only move a boundary layer of rows each, so on big levels
          // they cannot fix a large imbalance. Only run while a group is over the limit, for at
          // most rp_flow_rounds rounds. Each round:
          //  1. How much moves where: one rank solves a diffusion on the graph of groups,
