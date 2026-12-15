@@ -449,6 +449,7 @@ module air_data_type_routines
       air_data%options%processor_agglom = .TRUE.
       air_data%options%processor_agglom_ratio = 2
       air_data%options%processor_agglom_factor = 2
+      air_data%options%processor_agglom_type = 0
       air_data%options%process_eq_limit = 50
       air_data%options%subcomm = .FALSE.
 

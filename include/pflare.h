@@ -99,6 +99,22 @@ typedef enum {
    CF_CR,
 }  CFSplittingType;
 
+/*E
+  PCAIRProcessorAgglomType - The partitioner `PCAIR` uses to repartition the coarse grids when it reduces the number of active MPI ranks
+
+  Values:
++ `AIR_PROC_AGGLOM_PARMETIS` - ParMETIS through PETSc, on the host
+- `AIR_PROC_AGGLOM_DEVICE`   - a partitioner that runs on the device with Kokkos and reads the coarse matrix where it is; needs Kokkos matrices, any other matrix is partitioned with ParMETIS
+
+  Level: intermediate
+
+.seealso: [](ch_ksp), `PCAIR`, `PCAIRSetProcessorAgglomType()`, `PCAIRGetProcessorAgglomType()`, `PCAIRSetProcessorAgglom()`
+E*/
+typedef enum {
+   AIR_PROC_AGGLOM_PARMETIS,
+   AIR_PROC_AGGLOM_DEVICE,
+}  PCAIRProcessorAgglomType;
+
 #define PCAIR "air"
 #define PCPFLAREINV "pflareinv"
 
@@ -162,6 +178,7 @@ PETSC_EXTERN PetscErrorCode PCAIRGetNumLevels(PC, PetscInt *);
 PETSC_EXTERN PetscErrorCode PCAIRGetProcessorAgglom(PC, PetscBool *);
 PETSC_EXTERN PetscErrorCode PCAIRGetProcessorAgglomRatio(PC, PetscReal *);
 PETSC_EXTERN PetscErrorCode PCAIRGetProcessorAgglomFactor(PC, PetscInt *);
+PETSC_EXTERN PetscErrorCode PCAIRGetProcessorAgglomType(PC, PCAIRProcessorAgglomType *);
 PETSC_EXTERN PetscErrorCode PCAIRGetProcessEqLimit(PC, PetscInt *);
 PETSC_EXTERN PetscErrorCode PCAIRGetSubcomm(PC, PetscBool *);
 PETSC_EXTERN PetscErrorCode PCAIRGetStrongThreshold(PC, PetscReal *);
@@ -222,6 +239,7 @@ PETSC_EXTERN PetscErrorCode PCAIRSetAutoTruncateTol(PC, PetscReal);
 PETSC_EXTERN PetscErrorCode PCAIRSetProcessorAgglom(PC, PetscBool);
 PETSC_EXTERN PetscErrorCode PCAIRSetProcessorAgglomRatio(PC, PetscReal);
 PETSC_EXTERN PetscErrorCode PCAIRSetProcessorAgglomFactor(PC, PetscInt);
+PETSC_EXTERN PetscErrorCode PCAIRSetProcessorAgglomType(PC, PCAIRProcessorAgglomType);
 PETSC_EXTERN PetscErrorCode PCAIRSetProcessEqLimit(PC, PetscInt);
 PETSC_EXTERN PetscErrorCode PCAIRSetSubcomm(PC, PetscBool);
 PETSC_EXTERN PetscErrorCode PCAIRSetStrongThreshold(PC, PetscReal);

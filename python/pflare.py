@@ -39,6 +39,11 @@ class PCAIRZType(IntEnum):
     AIR_Z_LAIR     = 1
     AIR_Z_LAIR_SAI = 2
 
+class PCAIRProcessorAgglomType(IntEnum):
+    """Partitioners for the PCAIR processor agglomeration (PCAIRProcessorAgglomType in C)"""
+    AIR_PROC_AGGLOM_PARMETIS = 0
+    AIR_PROC_AGGLOM_DEVICE   = 1
+
 class WhichInverseType(IntEnum):
     """Selectors for pcair_get_poly_coeffs / pcair_set_poly_coeffs (WhichInverseType in C)"""
     COEFFS_INV_AFF         = 0  # Inverse of the fine-fine block A_ff
@@ -47,7 +52,7 @@ class WhichInverseType(IntEnum):
     COEFFS_INV_COARSE      = 3  # Inverse on the coarsest grid
 
 # Alias the enum members at module level for backwards compatibility
-for _enum_class in (CFSplittingType, PCPFLAREINVType, PCAIRZType, WhichInverseType):
+for _enum_class in (CFSplittingType, PCPFLAREINVType, PCAIRZType, PCAIRProcessorAgglomType, WhichInverseType):
     for _member in _enum_class:
         globals()[_member.name] = _member
 del _enum_class, _member
@@ -71,6 +76,7 @@ pcair_get_auto_truncate_tol            = pflare_defs.pcair_get_auto_truncate_tol
 pcair_get_processor_agglom             = pflare_defs.pcair_get_processor_agglom
 pcair_get_processor_agglom_ratio       = pflare_defs.pcair_get_processor_agglom_ratio
 pcair_get_processor_agglom_factor      = pflare_defs.pcair_get_processor_agglom_factor
+pcair_get_processor_agglom_type        = pflare_defs.pcair_get_processor_agglom_type
 pcair_get_process_eq_limit             = pflare_defs.pcair_get_process_eq_limit
 pcair_get_subcomm                      = pflare_defs.pcair_get_subcomm
 pcair_get_strong_threshold             = pflare_defs.pcair_get_strong_threshold
@@ -134,6 +140,7 @@ pcair_set_auto_truncate_tol            = pflare_defs.pcair_set_auto_truncate_tol
 pcair_set_processor_agglom             = pflare_defs.pcair_set_processor_agglom
 pcair_set_processor_agglom_ratio       = pflare_defs.pcair_set_processor_agglom_ratio
 pcair_set_processor_agglom_factor      = pflare_defs.pcair_set_processor_agglom_factor
+pcair_set_processor_agglom_type        = pflare_defs.pcair_set_processor_agglom_type
 pcair_set_process_eq_limit             = pflare_defs.pcair_set_process_eq_limit
 pcair_set_subcomm                      = pflare_defs.pcair_set_subcomm
 pcair_set_strong_threshold             = pflare_defs.pcair_set_strong_threshold
@@ -225,6 +232,7 @@ _PCAIR_OPTION_DOCS = {
     'processor_agglom':             ("whether to use a graph partitioner to repartition the coarse grids and reduce the number of active MPI ranks", "-pc_air_processor_agglom", "True"),
     'processor_agglom_ratio':       ("the local to non-local nnzs ratio that triggers processor agglomeration on all levels", "-pc_air_processor_agglom_ratio", "2.0"),
     'processor_agglom_factor':      ("the factor by which the number of active MPI ranks is reduced each time processor agglomeration is triggered", "-pc_air_processor_agglom_factor", "2"),
+    'processor_agglom_type':        ("the partitioner used by the processor agglomeration (a PCAIRProcessorAgglomType)", "-pc_air_processor_agglom_type", "AIR_PROC_AGGLOM_PARMETIS"),
     'process_eq_limit':             ("the average number of equations per rank below which processor agglomeration is triggered", "-pc_air_process_eq_limit", "50"),
     'subcomm':                      ("whether to exclude MPI ranks with no non-zeros from reductions by moving onto a subcommunicator after processor agglomeration", "-pc_air_subcomm", "False"),
     'cf_splitting_type':            ("the type of CF splitting to use (a CFSplittingType)", "-pc_air_cf_splitting_type", "CF_PMISR_DDC"),

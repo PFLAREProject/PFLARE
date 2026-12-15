@@ -771,6 +771,25 @@ module pcair_interfaces
       ierr = 0
 
    end subroutine PCAIRGetProcessorAgglomFactor  
+
+! -------------------------------------------------------------------------------------------------------------------------------
+
+   subroutine PCAIRGetProcessorAgglomType(pc, agglom_type, ierr) 
+
+      ! ~~~~~~~~
+      type(tPC), intent(inout)                 :: pc
+      PCAIRProcessorAgglomType, intent(out)    :: agglom_type
+      PetscErrorCode, intent(out)              :: ierr
+
+      type(air_options), pointer :: options
+      ! ~~~~~~~~
+
+      ! Get the options
+      call PCAIRGetOptions(pc, options)    
+      agglom_type = options%processor_agglom_type
+      ierr = 0
+
+   end subroutine PCAIRGetProcessorAgglomType
    
 ! -------------------------------------------------------------------------------------------------------------------------------
 
@@ -1902,6 +1921,37 @@ module pcair_interfaces
       ierr = 0
 
    end subroutine PCAIRSetProcessorAgglomFactor
+
+! -------------------------------------------------------------------------------------------------------------------------------
+
+   subroutine PCAIRSetProcessorAgglomType(pc, agglom_type, ierr) 
+
+      ! ~~~~~~~~
+      type(tPC), intent(inout)                 :: pc
+      PCAIRProcessorAgglomType, intent(in)     :: agglom_type
+      PetscErrorCode, intent(out)              :: ierr
+
+      type(air_options), pointer :: options
+      type(tPC)                  :: pc_shell      
+      PCAIRProcessorAgglomType   :: old_type
+      ! ~~~~~~~~
+
+      call PCAIRGetProcessorAgglomType(pc, old_type, ierr)
+      if (old_type == agglom_type) then
+         ierr = 0
+         return
+      end if
+
+      ! Set the options
+      call PCAIRGetOptionsAndShell(pc, options, pc_shell)    
+      call PCReset(pc_shell, ierr)
+      call PCReset_AIR_Shell(pc_shell, ierr)
+      call PCMarkNotSetUp_c(pc%v)      
+
+      options%processor_agglom_type = int(agglom_type)
+      ierr = 0
+
+   end subroutine PCAIRSetProcessorAgglomType
    
 ! -------------------------------------------------------------------------------------------------------------------------------
 

@@ -23,6 +23,11 @@ for earlier changes please see the git history.
   twice, giving far fewer reductions and a more accurate basis at high order,
   particularly with `newton_adaptive`
 - `-ksp_view` now shows how many roots a Newton basis GMRES polynomial applies
+- New `-pc_air_processor_agglom_type device`: partitions and moves the agglomerated coarse
+  levels on the device with Kokkos, rather than with ParMETIS and MatCreateSubMatrix on the host
+- The processor agglomeration in PCAIR is now triggered by the ratio of the local to the
+  non-local non-zeros summed over all ranks, rather than the average of each rank's own ratio,
+  which a single rank with few non-local non-zeros could keep high for several levels
 - `PCAIRSetSmoothType` no longer rebuilds the hierarchy when it already holds what the
   new smooth type needs, so a hierarchy built with `fc` can switch to `f` and back
   between solves (e.g., alternating with diagonal updates)

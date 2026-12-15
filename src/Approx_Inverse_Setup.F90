@@ -347,7 +347,7 @@ module approx_inverse_setup
          ! On any rank that isn't part of this subcomm, we then need to comm the coefficients 
          ! to those ranks, as petsc in debug mode checks that matscale (and mataxpy) all use
          ! the same coefficient, even if the matrix doesn't have any rows and hence wouldn't use them    
-         call MatMPICreateNonemptySubcomm(matrix, buffers%on_subcomm, buffers%matrix)     
+         call MatMPICreateNonemptySubcomm(matrix, buffers%on_subcomm, buffers%subcomm_root, buffers%matrix)     
       else
 
          buffers%matrix = matrix
@@ -496,11 +496,11 @@ module approx_inverse_setup
 
          if (inverse_type == PFLAREINV_ARNOLDI) then
 
-            ! We know rank 0 will always have the coefficients, just broadcast them to everyone on MPI_COMM_MATRIX
+            ! The lowest rank with rows has the coefficients, just broadcast them to everyone on MPI_COMM_MATRIX
             ! Some of the ranks on MPI_COMM_MATRIX will already have the coefficients, but I'm not going 
             ! to bother creating an intercommunicator to send the coefficients from any rank on the comm of buffers%matrix
             ! to the comm of ranks which aren't in MPI_COMM_MATRIX but are in buffers%matrix
-            call MPI_Ibcast(coefficients, size(coefficients, 1), MPIU_REAL, 0, &
+            call MPI_Ibcast(coefficients, size(coefficients, 1), MPIU_REAL, buffers%subcomm_root, &
                      MPI_COMM_MATRIX, buffers%request, errorcode)
 
          ! Gmres polynomial with Newton basis - Can only use matrix-free
@@ -511,14 +511,15 @@ module approx_inverse_setup
             ! so the ranks not on the subcomm need to match that size before the broadcast
             ! The composite has four columns, the roots of its inner then its outer polynomial
             coeff_shape = shape(coefficients)
-            call MPI_Bcast(coeff_shape, 2, MPI_INTEGER, 0, MPI_COMM_MATRIX, errorcode)
+            call MPI_Bcast(coeff_shape, 2, MPI_INTEGER, buffers%subcomm_root, MPI_COMM_MATRIX, errorcode)
             if (any(coeff_shape /= shape(coefficients))) then
                deallocate(coefficients)
                allocate(coefficients(coeff_shape(1), coeff_shape(2)))
             end if
 
             ! Have to broadcast the 2D real and imaginary roots
-            call MPI_Ibcast(coefficients, size(coefficients, 1) * size(coefficients, 2), MPIU_REAL, 0, &
+            call MPI_Ibcast(coefficients, size(coefficients, 1) * size(coefficients, 2), MPIU_REAL, &
+                     buffers%subcomm_root, &
                      MPI_COMM_MATRIX, buffers%request, errorcode)
          end if
       end if  

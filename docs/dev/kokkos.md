@@ -1,7 +1,7 @@
 # Kokkos development (agent reference)
 
 Conventions
-- A Fortran file `src/X.F90` has its GPU/threaded sibling `src/Xk.kokkos.cxx` (trailing `k` on the stem; the `.kokkos.cxx` suffix triggers PETSc's Kokkos build rules). Existing pairs include `PMISR_Modulek`, `Grid_Transferk`, `Gmres_Polyk`, `Gmres_Poly_Newtonk`, `Gmres_Poly_Arnoldik`, `SAI_Zk`, `DDC_Modulek`, `MatDiagDomk`, `Device_Datak`, `PETSc_Helperk`, `VecISCopyLocalk`.
+- A Fortran file `src/X.F90` has its GPU/threaded sibling `src/Xk.kokkos.cxx` (trailing `k` on the stem; the `.kokkos.cxx` suffix triggers PETSc's Kokkos build rules). Existing pairs include `PMISR_Modulek`, `Grid_Transferk`, `Gmres_Polyk`, `Gmres_Poly_Newtonk`, `Gmres_Poly_Arnoldik`, `SAI_Zk`, `DDC_Modulek`, `MatDiagDomk`, `Device_Datak`, `PETSc_Helperk`, `VecISCopyLocalk`, `Repartitionk` (with `Repartition_Migratek` for its device migration).
 - Kernels are exported as `PETSC_INTERN void <snake_case>_kokkos(...)` and called from Fortran through ISO-C interfaces in `src/C_PETSc_Interfaces.F90` / `src/C_Fortran_Bindings.F90`. Shared typedefs/helpers live in `include/kokkos_helper.hpp`.
 - Build constraints: C++20; CI compiles with `-Wall -Werror -Wunused-result`.
 - Kokkos has a hard 20MB limit on level-1 team scratch memory. Row-wise systems that can exceed it must fall back to a sparse/global-memory formulation (see `SAI_Zk.kokkos.cxx` and commit e49d5ec for the pattern).
@@ -9,6 +9,7 @@ Conventions
 Debug-compare mode (`PFLARE_KOKKOS_DEBUG=1`)
 - Read once and cached by `kokkos_debug()` in `src/PETSc_Helper.F90` — restart the process to change it.
 - When set, code paths in `CF_Splitting.F90`, `FC_Smooth.F90`, `DDC_Module.F90`, `Grid_Transfer.F90`, `Gmres_Poly_Newton.F90`, `Gmres_Poly_Arnoldi.F90`, `SAI_Z.F90` run both the CPU and Kokkos implementations and compare results against the precision-dependent `PFLARE_TOL_MATFREE_*` tolerances in `src/Pflare_Parameters.F90`. A mismatch aborts with an error.
+- The processor agglomeration with the device partitioner (`AIR_MG_Setup.F90`) moves the coarse matrix and R to their new ranks on the host as real matrices, also moves them on the device (`repartition_migrate`) and compares layouts, sparsity and values (`repartition_compare_debug` in `Repartition.F90`); the one point P is moved on the device and compared against its assembled host move. It moves both Kokkos matrices and raw shell copies of them. The device partitioner checks its tracked cut and group weights against a recomputation on the host. The debug never changes what the algorithms do (no debug-only thresholds or code paths), only adds checks.
 - When adding a new Kokkos kernel, wire its CPU/Kokkos comparison into the calling Fortran routine under `if (kokkos_debug())`, following the existing patterns in those files.
 
 Test sequence after any Kokkos change (each step must pass `make check` + `make tests_short`):

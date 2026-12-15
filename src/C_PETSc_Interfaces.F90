@@ -41,14 +41,80 @@ module c_petsc_interfaces
       end subroutine MatPartitioning_c         
  
    end interface  
+
+   interface
+
+      subroutine repartition_device_kokkos(A_array, n_parts, proc_stride, debug_int, keep_targets_int, &
+                  index, targets_handle) &
+         bind(c, name="repartition_device_kokkos")
+         use iso_c_binding
+         integer(c_long_long) :: A_array
+         PetscInt, value :: n_parts
+         PetscInt :: proc_stride
+         integer(c_int), value :: debug_int, keep_targets_int
+         integer(c_long_long) :: index
+         integer(c_long_long) :: targets_handle
+      end subroutine repartition_device_kokkos
+
+   end interface
+
+   interface
+
+      subroutine repartition_targets_index_kokkos(targets_handle, index) &
+         bind(c, name="repartition_targets_index_kokkos")
+         use iso_c_binding
+         integer(c_long_long) :: targets_handle
+         integer(c_long_long) :: index
+      end subroutine repartition_targets_index_kokkos
+
+   end interface
+
+   interface
+
+      subroutine repartition_targets_free_kokkos(targets_handle) &
+         bind(c, name="repartition_targets_free_kokkos")
+         use iso_c_binding
+         integer(c_long_long) :: targets_handle
+      end subroutine repartition_targets_free_kokkos
+
+   end interface
+
+   interface
+
+      subroutine repartition_migrate_kokkos(targets_handle, A_array, move_a_int, R_array, move_r_int, replace_int) &
+         bind(c, name="repartition_migrate_kokkos")
+         use iso_c_binding
+         integer(c_long_long) :: targets_handle
+         integer(c_long_long) :: A_array, R_array
+         integer(c_int), value :: move_a_int, move_r_int, replace_int
+      end subroutine repartition_migrate_kokkos
+
+      subroutine raw_shell_copy_kokkos(A_array, B_array) &
+         bind(c, name="raw_shell_copy_kokkos")
+         use iso_c_binding
+         integer(c_long_long) :: A_array, B_array
+      end subroutine raw_shell_copy_kokkos
+
+   end interface
+
+   interface
+
+      subroutine one_point_shell_repartition_kokkos(P_array, targets_handle) &
+         bind(c, name="one_point_shell_repartition_kokkos")
+         use iso_c_binding
+         integer(c_long_long) :: P_array
+         integer(c_long_long) :: targets_handle
+      end subroutine one_point_shell_repartition_kokkos
+
+   end interface
    
    interface   
       
-      function MatMPICreateNonemptySubcomm_c(A_array, on_subcomm, B_array) &
+      function MatMPICreateNonemptySubcomm_c(A_array, on_subcomm, root, B_array) &
          bind(c, name="MatMPICreateNonemptySubcomm_c")
          use iso_c_binding
          integer(c_long_long) :: A_array
-         integer(c_int)       :: on_subcomm
+         integer(c_int)       :: on_subcomm, root
          integer(c_long_long) :: B_array
          PetscErrorCode       :: MatMPICreateNonemptySubcomm_c
       end function MatMPICreateNonemptySubcomm_c         

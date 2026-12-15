@@ -28,6 +28,8 @@ module tsqr
       logical                          :: subcomm = .FALSE.
       ! Did we actually end up on a subcomm
       logical                          :: on_subcomm = .FALSE.
+      ! The lowest rank with rows, which sends the results from the subcomm to every rank
+      integer                          :: subcomm_root = 0
       integer                          :: proc_stride = 1
    end type tsqr_buffers   
 

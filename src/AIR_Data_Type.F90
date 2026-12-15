@@ -75,6 +75,12 @@ module air_data_type
       ! each time when doing processor agglomeration
       ! -pc_air_processor_agglom_ratio
       integer :: processor_agglom_factor = 2   
+      ! The partitioner used by the processor agglomeration
+      ! 0 - ParMETIS through PETSc, on the host
+      ! 1 - Our device partitioner, which reads Kokkos matrices where they are
+      !     (ParMETIS is still used for matrices that are not Kokkos matrices)
+      ! -pc_air_processor_agglom_type
+      integer :: processor_agglom_type = 0
       ! If on average there are fewer than this number of equations per rank
       ! processor agglomeration will be triggered
       ! -pc_air_process_eq_limit

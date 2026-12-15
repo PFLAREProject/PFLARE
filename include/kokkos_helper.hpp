@@ -71,7 +71,7 @@ PETSC_VISIBILITY_INTERNAL void mat_duplicate_copy_plus_diag_raw_kokkos(Mat *inpu
 
 // ~~~~~~~~~~~~~~~~~~
 // Level matrices kept as device views (a "raw shell"): a MATSHELL whose context holds the blocks as a
-// RawAIJKokkos, a host copy of garray and a halo PetscSF built as PETSc builds an MPIAIJ matrix's
+// RawAIJKokkos, a host copy of garray and a halo PetscSF with the graph of an MPIAIJ matrix's
 // Mvctx. The setup kernels read either kind of matrix through AIJDeviceAccess (PETSc_Helperk)
 // ~~~~~~~~~~~~~~~~~~
 // Device access to an AIJ matrix's blocks, from a MATSEQAIJKOKKOS / MATMPIAIJKOKKOS or a raw shell
@@ -89,6 +89,8 @@ struct AIJDeviceAccess {
    // garray on the host (as MatMPIAIJGetSeqAIJ's colmap) and the halo SF (as MatGetMultPetscSF)
    const PetscInt *colmap = nullptr;
    PetscSF sf = NULL;
+   // garray on the device, for raw shells only (nullptr otherwise)
+   const PetscInt *colmap_d = nullptr;
    // The blocks when the input is a PETSc matrix (for the restores)
    Mat mat_local = NULL, mat_nonlocal = NULL;
 };
@@ -97,11 +99,22 @@ PETSC_VISIBILITY_INTERNAL bool is_raw_shell(Mat A);
 // Fill acc from A (a Kokkos AIJ matrix or a raw shell); restore after use
 PETSC_VISIBILITY_INTERNAL void aij_device_access_get(Mat A, AIJDeviceAccess &acc);
 PETSC_VISIBILITY_INTERNAL void aij_device_access_restore(AIJDeviceAccess &acc);
+// The halo SF of a matrix's off-rank columns garray_d in the column layout cmap (PETSc_Helperk)
+PETSC_VISIBILITY_INTERNAL void halo_sf_from_garray_kokkos(MPI_Comm comm, PetscLayout cmap, const PetscInt n_ghost, PetscIntKokkosView garray_d, PetscSF *sf);
 // Makes a raw shell holding raw (the shell shares the views; raw is left as it was)
 PETSC_VISIBILITY_INTERNAL void raw_shell_create_kokkos(const RawAIJKokkos &raw, Mat *A);
 // The global column and value of each row's entry in a one point shell prolongator
 // (Grid_Transferk), false if P isn't one
 PETSC_VISIBILITY_INTERNAL bool one_point_shell_targets_kokkos(Mat P, const PetscInt sentinel, PetscIntKokkosView &target_global_d, PetscScalarKokkosView &weight_d);
+
+// The sorted distinct values of vals_d as a new view; vals_d is sorted in place (PETSc_Helperk)
+PETSC_VISIBILITY_INTERNAL void sorted_unique_kokkos(PetscIntKokkosView vals_d, PetscIntKokkosView &unique_d);
+// The new global number of every local row of a repartitioned matrix on the device, and the new
+// local size and first global row of this rank, from the targets handle of the device
+// partitioner (Repartition_Migratek). Collective the first time it is called for a handle
+PETSC_VISIBILITY_INTERNAL void repartition_numbering_kokkos(void *targets_handle, PetscIntKokkosView &newnum_d, PetscInt &new_local, PetscInt &new_start);
+// Does every row stay where it is in a targets handle (nothing was merged) (Repartitionk)
+PETSC_VISIBILITY_INTERNAL bool repartition_identity_kokkos(void *targets_handle);
 
 extern intKokkosView cf_markers_local_d;
 extern PetscScalarKokkosView diag_dom_ratio_local_d;
@@ -275,6 +288,18 @@ PetscInt binary_search_sorted(const ViewType &sorted_view, const PetscInt size, 
          hi = mid - 1;
    }
    return -1;
+}
+
+// The first position in the sorted j[start, end) that is not below key
+template <typename T, typename KeyType>
+KOKKOS_INLINE_FUNCTION PetscInt lower_bound_sorted(const T *j, PetscInt start, PetscInt end, const KeyType key)
+{
+   while (start < end) {
+      const PetscInt mid = start + (end - start) / 2;
+      if (j[mid] < key) start = mid + 1;
+      else end = mid;
+   }
+   return start;
 }
 
 #endif

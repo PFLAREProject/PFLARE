@@ -8,6 +8,7 @@
 #define PCPFLAREINV 'pflareinv'
 #define PCPFLAREINVType PetscEnum
 #define PCAIRZType PetscEnum
+#define PCAIRProcessorAgglomType PetscEnum
 #define CFSplittingType PetscEnum
 
 #endif

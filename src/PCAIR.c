@@ -39,6 +39,7 @@ PETSC_EXTERN void PCAIRGetNumLevels_c(PC *pc, PetscInt *input_int);
 PETSC_EXTERN void PCAIRGetProcessorAgglom_c(PC *pc, PetscBool *input_bool);
 PETSC_EXTERN void PCAIRGetProcessorAgglomRatio_c(PC *pc, PetscReal *input_real);
 PETSC_EXTERN void PCAIRGetProcessorAgglomFactor_c(PC *pc, PetscInt *input_int);
+PETSC_EXTERN void PCAIRGetProcessorAgglomType_c(PC *pc, PCAIRProcessorAgglomType *agglom_type);
 PETSC_EXTERN void PCAIRGetProcessEqLimit_c(PC *pc, PetscInt *input_int);
 PETSC_EXTERN void PCAIRGetSubcomm_c(PC *pc, PetscBool *input_bool);
 PETSC_EXTERN void PCAIRGetStrongThreshold_c(PC *pc, PetscReal *input_real);
@@ -101,6 +102,7 @@ PETSC_EXTERN void PCAIRSetAutoTruncateTol_c(PC *pc, PetscReal input_real);
 PETSC_EXTERN void PCAIRSetProcessorAgglom_c(PC *pc, PetscBool input_bool);
 PETSC_EXTERN void PCAIRSetProcessorAgglomRatio_c(PC *pc, PetscReal input_real);
 PETSC_EXTERN void PCAIRSetProcessorAgglomFactor_c(PC *pc, PetscInt input_int);
+PETSC_EXTERN void PCAIRSetProcessorAgglomType_c(PC *pc, PCAIRProcessorAgglomType agglom_type);
 PETSC_EXTERN void PCAIRSetProcessEqLimit_c(PC *pc, PetscInt input_int);
 PETSC_EXTERN void PCAIRSetSubcomm_c(PC *pc, PetscBool input_bool);
 PETSC_EXTERN void PCAIRSetStrongThreshold_c(PC *pc, PetscReal input_real);
@@ -614,6 +616,28 @@ PETSC_EXTERN PetscErrorCode PCAIRGetProcessorAgglomFactor(PC pc, PetscInt *input
    PetscFunctionBegin;
    PetscCall(PCAIRCheckType(pc));
    PCAIRGetProcessorAgglomFactor_c(&pc, input_int);
+   PetscFunctionReturn(PETSC_SUCCESS);
+}
+/*@
+  PCAIRGetProcessorAgglomType - Returns the partitioner `PCAIR` uses to repartition the coarse grids during processor agglomeration
+
+  Not Collective
+
+  Input Parameter:
+. pc - the `PCAIR` preconditioner context
+
+  Output Parameter:
+. agglom_type - the partitioner, one of `AIR_PROC_AGGLOM_PARMETIS` or `AIR_PROC_AGGLOM_DEVICE`
+
+  Level: advanced
+
+.seealso: [](ch_ksp), `PCAIR`, `PCAIRSetProcessorAgglomType()`, `PCAIRProcessorAgglomType`, `PCAIRGetProcessorAgglom()`, `PCAIRGetProcessorAgglomFactor()`
+@*/
+PETSC_EXTERN PetscErrorCode PCAIRGetProcessorAgglomType(PC pc, PCAIRProcessorAgglomType *agglom_type)
+{
+   PetscFunctionBegin;
+   PetscCall(PCAIRCheckType(pc));
+   PCAIRGetProcessorAgglomType_c(&pc, agglom_type);
    PetscFunctionReturn(PETSC_SUCCESS);
 }
 /*@
@@ -1994,6 +2018,36 @@ PETSC_EXTERN PetscErrorCode PCAIRSetProcessorAgglomFactor(PC pc, PetscInt input_
    // so a factor of one would never get there and anything less makes no sense
    PetscCheck(input_int >= 2, PetscObjectComm((PetscObject)pc), PETSC_ERR_ARG_OUTOFRANGE, "Processor agglomeration factor %" PetscInt_FMT " must be at least 2", input_int);
    PCAIRSetProcessorAgglomFactor_c(&pc, input_int);
+   PetscFunctionReturn(PETSC_SUCCESS);
+}
+/*@
+  PCAIRSetProcessorAgglomType - Sets the partitioner `PCAIR` uses to repartition the coarse grids during processor agglomeration
+
+  Logically Collective
+
+  Input Parameters:
++ pc          - the `PCAIR` preconditioner context
+- agglom_type - the partitioner, one of `AIR_PROC_AGGLOM_PARMETIS` or `AIR_PROC_AGGLOM_DEVICE`
+
+  Options Database Key:
+. -pc_air_processor_agglom_type (parmetis|device) - the partitioner used by the processor agglomeration; defaults to parmetis
+
+  Level: advanced
+
+  Notes:
+  Only relevant when processor agglomeration is enabled (see `PCAIRSetProcessorAgglom()`).
+
+  `AIR_PROC_AGGLOM_DEVICE` partitions on the device with Kokkos, reading the coarse matrix where it is. It first
+  groups whole MPI ranks and then moves rows across the boundaries of the groups, balancing the nonzeros of the
+  groups. It needs PETSc Kokkos matrices; any other matrix is partitioned with ParMETIS.
+
+.seealso: [](ch_ksp), `PCAIR`, `PCAIRGetProcessorAgglomType()`, `PCAIRProcessorAgglomType`, `PCAIRSetProcessorAgglom()`, `PCAIRSetProcessorAgglomFactor()`
+@*/
+PETSC_EXTERN PetscErrorCode PCAIRSetProcessorAgglomType(PC pc, PCAIRProcessorAgglomType agglom_type)
+{
+   PetscFunctionBegin;
+   PetscCall(PCAIRCheckType(pc));
+   PCAIRSetProcessorAgglomType_c(&pc, agglom_type);
    PetscFunctionReturn(PETSC_SUCCESS);
 }
 /*@
@@ -3403,6 +3457,7 @@ static PetscErrorCode PCSetFromOptions_AIR_c(PC pc, PetscOptionItems PetscOption
    PetscReal input_real, old_real;
    PCPFLAREINVType old_type, type;
    PCAIRZType old_z_type, z_type;
+   PCAIRProcessorAgglomType old_agglom_type, agglom_type;
    CFSplittingType old_cf_type, cf_type;
    char old_string[PETSC_MAX_PATH_LEN] ,input_string[PETSC_MAX_PATH_LEN];
 
@@ -3676,6 +3731,12 @@ static PetscErrorCode PCSetFromOptions_AIR_c(PC pc, PetscOptionItems PetscOption
    input_int = old_int;
    PetscCall(PetscOptionsInt("-pc_air_processor_agglom_factor", "Factor to reduce MPI ranks by", "PCAIRSetProcessorAgglomFactor", old_int, &input_int, NULL));
    PetscCall(PCAIRSetProcessorAgglomFactor(pc, input_int));
+   // ~~~~
+   const char *const PCAIRProcessorAgglomTypes[] = {"PARMETIS", "DEVICE", "PCAIRProcessorAgglomType", "AIR_PROC_AGGLOM_", NULL};
+   PetscCall(PCAIRGetProcessorAgglomType(pc, &old_agglom_type));
+   agglom_type = old_agglom_type;
+   PetscCall(PetscOptionsEnum("-pc_air_processor_agglom_type", "Partitioner for the processor agglomeration", "PCAIRSetProcessorAgglomType", PCAIRProcessorAgglomTypes, (PetscEnum)old_agglom_type, (PetscEnum *)&agglom_type, &flg));
+   PetscCall(PCAIRSetProcessorAgglomType(pc, agglom_type));
    // ~~~~        
    PetscCall(PCAIRGetProcessEqLimit(pc, &old_int));
    input_int = old_int;
@@ -3728,6 +3789,7 @@ static PetscErrorCode PCView_AIR_c(PC pc, PetscViewer viewer)
    PetscReal input_real, input_real_two;
    PCPFLAREINVType input_type;
    PCAIRZType z_type;
+   PCAIRProcessorAgglomType agglom_type;
    CFSplittingType cf_type;
    char input_string[PETSC_MAX_PATH_LEN];
 
@@ -3769,7 +3831,8 @@ static PetscErrorCode PCView_AIR_c(PC pc, PetscViewer viewer)
       PetscCall(PCAIRGetProcessorAgglomRatio(pc, &input_real));
       PetscCall(PCAIRGetProcessorAgglomFactor(pc, &input_int));
       PetscCall(PCAIRGetProcessEqLimit(pc, &input_int_two));
-      if (flg) PetscCall(PetscViewerASCIIPrintf(viewer, "  Processor agglomeration with factor=%" PetscInt_FMT ", ratio=%f and eq limit=%" PetscInt_FMT " \n", input_int, input_real, input_int_two));
+      PetscCall(PCAIRGetProcessorAgglomType(pc, &agglom_type));
+      if (flg) PetscCall(PetscViewerASCIIPrintf(viewer, "  Processor agglomeration with factor=%" PetscInt_FMT ", ratio=%f and eq limit=%" PetscInt_FMT ", partitioned with %s \n", input_int, input_real, input_int_two, agglom_type == AIR_PROC_AGGLOM_DEVICE ? "the device partitioner (ParMETIS for non-Kokkos matrices)" : "ParMETIS"));
       PetscCall(PCAIRGetSubcomm(pc, &flg));
       if (flg) PetscCall(PetscViewerASCIIPrintf(viewer, "  Polynomial coefficients calculated on subcomm \n"));
       
