@@ -5,7 +5,7 @@ module ddc_module
    use petsc_helper, only: kokkos_debug, MatCreateSubMatrixWrapper, MatGetTypeEffective
    use c_petsc_interfaces, only: copy_cf_markers_d2h, ddc_kokkos
    use pmisr_module, only: pmisr_existing_measure_implicit_transpose, pmisr_random_numbers
-   use pflare_parameters, only: C_POINT, F_POINT
+   use pflare_parameters, only: C_POINT, F_POINT, PFLARE_DDC_MAX_SWAP_SHARE
    use matdiagdom, only: MatDiagDomRatio
 
 #include "petsc/finclude/petscmat.h"
@@ -28,8 +28,8 @@ module ddc_module
       ! If fraction_swap > 0 it uses fraction_swap as the local fraction of worst F points to swap to C
       !  We bin the diag dom ratios for speed rather than sort and swap every row in the bin that
       !  the fraction lands in and above, so it can swap more than the fraction, e.g., if many
-      !  rows have the same ratio. If that would swap every local F point, we only swap the fraction,
-      !  along with every row with a ratio greater than 1
+      !  rows have the same ratio. If that would swap at least PFLARE_DDC_MAX_SWAP_SHARE of the
+      !  local F points, we only swap the fraction, along with every row with a ratio greater than 1
 
       ! ~~~~~~
       type(tMat), target, intent(in)      :: input_mat
@@ -196,8 +196,8 @@ module ddc_module
       ! If fraction_swap > 0 it uses fraction_swap as the local fraction of worst F points to swap to C
       !  We bin the diag dom ratios for speed rather than sort and swap every row in the bin that
       !  the fraction lands in and above, so it can swap more than the fraction, e.g., if many
-      !  rows have the same ratio. If that would swap every local F point, we only swap the fraction,
-      !  along with every row with a ratio greater than 1
+      !  rows have the same ratio. If that would swap at least PFLARE_DDC_MAX_SWAP_SHARE of the
+      !  local F points, we only swap the fraction, along with every row with a ratio greater than 1
       !
       ! When Aff is present and the trigger path runs, the halo scatters inside
       ! pmisr_existing_measure_implicit_transpose use Aff's own mult PetscSF
@@ -220,7 +220,7 @@ module ddc_module
       PetscInt :: input_row_start, input_row_end_plus_one
       PetscInt :: idx, search_size, fine_size, frac_size
       integer :: bin_sum, bin_boundary, bin, errorcode
-      PetscInt :: swap_count, bin_count, bin_swap, bin_seen, above_one_count, cap_size, cap_sum
+      PetscInt :: swap_count, bin_count, bin_swap, bin_seen, above_one_count, zero_count, cap_size, cap_sum
       logical :: cap_swap
       integer :: max_luby_steps
       PetscErrorCode :: ierr
@@ -434,15 +434,20 @@ module ddc_module
             swap_dom_val = real(bin_boundary-1, kind=kind(swap_dom_val))/real(size(dom_bins), kind=kind(swap_dom_val))
 
             ! That can swap many more rows than search_size, if many rows are in the same bin
-            ! If it would swap every local F point, e.g., if every row has the same ratio, 
-            ! we would be left with no local F points at all
-            ! In that case we only swap search_size rows instead
+            ! e.g., if every row has the same ratio we would be left with no local F points at all
+            ! This also happens if almost every row has the same ratio, e.g., on a structured grid
+            ! where the first pass gives an Aff with the same weak connections in every interior row
+            ! and only the boundary rows differ
+            ! If it would swap at least PFLARE_DDC_MAX_SWAP_SHARE of the local F points we only
+            ! swap search_size rows instead
             swap_count = 0
             do ifree = 1, local_rows
                if (diag_dom_ratio(ifree) == 0 .OR. diag_dom_ratio(ifree) < swap_dom_val) cycle
                swap_count = swap_count + 1
             end do
-            cap_swap = swap_count == local_rows .AND. search_size < local_rows
+            cap_swap = swap_count > search_size .AND. &
+                  real(swap_count, kind=PETSC_REAL_KIND) >= &
+                  PFLARE_DDC_MAX_SWAP_SHARE * real(local_rows, kind=PETSC_REAL_KIND)
 
          end if
 
@@ -467,10 +472,15 @@ module ddc_module
 
             ! The rows with a ratio greater than 1 are not diagonally dominant and we always
             ! swap all of them, even if that is more than search_size rows
+            ! The rows with a ratio of zero (only a diagonal in Aff) are never swapped
             above_one_count = 0
+            zero_count = 0
             do ifree = 1, local_rows
                if (diag_dom_ratio(ifree) > 1) above_one_count = above_one_count + 1
+               if (diag_dom_ratio(ifree) == 0) zero_count = zero_count + 1
             end do
+            ! The zero rows are all in the bottom bin, take them out so we never count them below
+            dom_bins(1) = dom_bins(1) - int(zero_count)
 
             ! The number of rows we still have to swap with a ratio of 1 or less
             cap_size = search_size - above_one_count
@@ -496,6 +506,9 @@ module ddc_module
             bin_seen = 0
 
             do ifree = 1, local_rows
+
+               ! Never swap a row that only has a diagonal in Aff
+               if (diag_dom_ratio(ifree) == 0) cycle
 
                if (.NOT. diag_dom_ratio(ifree) > 1) then
 

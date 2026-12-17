@@ -64,6 +64,7 @@ tests/newton_scale
 tests/pflareinv_exact_inverse
 tests/pflareinv_sai_rank_deficient
 tests/pmisr_nonsymmetric
+tests/ddc_fraction_ties
 tests/poly_zero_coeffs
 tests/leja_ordering
 tests/newton_root_clustering

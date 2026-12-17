@@ -1042,6 +1042,10 @@ run_tests_no_load_short_serial:
 	./pmisr_nonsymmetric -n 700
 #
 	@echo ""
+	@echo "Test the DDC never swaps more than the requested fraction of F points when many ratios tie"
+	./ddc_fraction_ties -n 2000
+#
+	@echo ""
 	@echo "Test the modified Leja ordering of the Newton basis roots is invariant to scaling"
 	./leja_ordering
 #
@@ -1883,6 +1887,11 @@ else
 	@echo "Test the PMISR CF splitting directly on a structurally nonsymmetric strength matrix in parallel"
 	$(MPIEXEC) -n 2 ./pmisr_nonsymmetric -n 700
 	$(MPIEXEC) -n 4 ./pmisr_nonsymmetric -n 700
+#
+	@echo ""
+	@echo "Test the DDC never swaps more than the requested fraction of F points when many ratios tie in parallel"
+	$(MPIEXEC) -n 2 ./ddc_fraction_ties -n 2000
+	$(MPIEXEC) -n 4 ./ddc_fraction_ties -n 2000
 #
 	@echo ""
 	@echo "Test processor agglomeration picks the smallest stride that meets the process eq limit in parallel"

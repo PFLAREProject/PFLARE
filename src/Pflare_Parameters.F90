@@ -50,6 +50,17 @@ module pflare_parameters
    integer, parameter :: F_POINT = -1
 
    ! --------------------------------------------------------
+   ! DDC parameters
+   ! --------------------------------------------------------
+   ! The fixed fraction DDC bins the diagonal dominance ratios and swaps every F row in the
+   ! bin the fraction lands in and above, which can swap more than the fraction if many rows
+   ! have the same ratio. If that would swap at least this share of the local F points it
+   ! swaps only the fraction instead, e.g., on structured grids where almost every F row has
+   ! the same ratio and swapping the whole bin collapses the coarsening
+   ! Must match ddc_max_swap_share in DDC_Modulek.kokkos.cxx
+   PetscReal, parameter :: PFLARE_DDC_MAX_SWAP_SHARE = 0.7
+
+   ! --------------------------------------------------------
    ! Compatible relaxation (CF_CR) parameters
    ! --------------------------------------------------------
    ! Number of weighted Jacobi sweeps on Aff per CR pass

@@ -8,6 +8,11 @@
 
 //------------------------------------------------------------------------------------------------------------------------
 
+// If the fixed fraction DDC would swap at least this share of the local F points, because
+// many rows are in the same bin, it only swaps the fraction
+// Must match PFLARE_DDC_MAX_SWAP_SHARE in Pflare_Parameters.F90
+static constexpr PetscReal ddc_max_swap_share = 0.7;
+
 // The (zero-based) bin of a diagonal dominance ratio, with n_bins bins between 0 and 1
 // The top bin also takes ratios above one, along with negative or NaN ratios
 // We test in floating point first so we never convert NaN or a huge value to an int
@@ -187,26 +192,42 @@ PETSC_INTERN void ddc_kokkos(Mat *input_mat, const PetscReal fraction_swap, cons
          swap_dom_val = double(bin_boundary) / double(dom_bins_d.extent(0));
 
          // That can swap many more rows than search_size, if many rows are in the same bin
-         // If it would swap every local F point, e.g., if every row has the same ratio,
-         // we would be left with no local F points at all
-         // In that case we only swap search_size rows instead
+         // e.g., if every row has the same ratio we would be left with no local F points at all
+         // This also happens if almost every row has the same ratio, e.g., on a structured grid
+         // where the first pass gives an Aff with the same weak connections in every interior row
+         // and only the boundary rows differ
+         // If it would swap at least ddc_max_swap_share of the local F points we only
+         // swap search_size rows instead
          PetscInt swap_count = 0;
          Kokkos::parallel_reduce ("ReductionSwapCount", Kokkos::RangePolicy<>(exec, 0, local_rows_aff), KOKKOS_LAMBDA (const PetscInt i, PetscInt& update) {
             if (diag_dom_ratio_d(i) != 0.0 && diag_dom_ratio_d(i) >= swap_dom_val) update++;
          }, swap_count);
-         cap_swap = swap_count == local_rows_aff && search_size < local_rows_aff;
+         cap_swap = swap_count > search_size &&
+               PetscReal(swap_count) >= ddc_max_swap_share * PetscReal(local_rows_aff);
 
          if (cap_swap)
          {
             // The rows with a ratio greater than 1 are not diagonally dominant and we always
             // swap all of them, even if that is more than search_size rows
-            PetscInt above_one_count = 0;
-            Kokkos::parallel_reduce ("ReductionAboveOne", Kokkos::RangePolicy<>(exec, 0, local_rows_aff), KOKKOS_LAMBDA (const PetscInt i, PetscInt& update) {
-               if (diag_dom_ratio_d(i) > 1) update++;
-            }, above_one_count);
+            // The rows with a ratio of zero (only a diagonal in Aff) are never swapped
+            PetscInt above_one_count = 0, zero_count = 0;
+            Kokkos::parallel_reduce ("ReductionAboveOne", Kokkos::RangePolicy<>(exec, 0, local_rows_aff), KOKKOS_LAMBDA (const PetscInt i, PetscInt& above, PetscInt& zero) {
+               if (diag_dom_ratio_d(i) > 1) above++;
+               if (diag_dom_ratio_d(i) == 0.0) zero++;
+            }, above_one_count, zero_count);
 
-            // The number of rows with a ratio of 1 or less, and how many of them we still have to swap
-            const PetscInt le_one_count = local_rows_aff - above_one_count;
+            // The zero rows are all in the bottom bin, take them out of the inclusive sums
+            // so we never count them below
+            if (zero_count > 0)
+            {
+               Kokkos::parallel_for(
+                  Kokkos::RangePolicy<>(exec, 0, n_bins), KOKKOS_LAMBDA(const int i) {
+                     dom_bins_d(i) -= zero_count;
+               });
+            }
+
+            // The number of non-zero rows with a ratio of 1 or less, and how many of them we still have to swap
+            const PetscInt le_one_count = local_rows_aff - above_one_count - zero_count;
             const PetscInt cap_size = search_size - above_one_count;
 
             // If there are none left to swap, bin_first is above the top bin
@@ -264,8 +285,9 @@ PETSC_INTERN void ddc_kokkos(Mat *input_mat, const PetscReal fraction_swap, cons
          Kokkos::parallel_scan(Kokkos::RangePolicy<>(exec, 0, local_rows_aff), KOKKOS_LAMBDA (const PetscInt i, int64_t& bin_seen, const bool final) {
 
             // We always swap the rows with a ratio greater than 1
-            bool swap = true;
-            if (!(diag_dom_ratio_d(i) > 1))
+            // and never swap a row that only has a diagonal in Aff
+            bool swap = diag_dom_ratio_d(i) != 0.0;
+            if (swap && !(diag_dom_ratio_d(i) > 1))
             {
                const int bin = ddc_bin(diag_dom_ratio_d(i), n_bins);
                swap = bin > bin_first;
