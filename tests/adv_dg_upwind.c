@@ -2081,9 +2081,9 @@ int main(int argc, char **argv)
 
     /* Filter near-zero entries from DinvA
        Each cell's diagonal block of DinvA is the identity, but the round-off
-       left in it off the diagonal reaches just above 1e-15 for p = 3 */
+       left in it off the diagonal reaches 2.1e-15 for p = 3 in 3D */
     {
-      PetscReal     filter_tol = 2e-15;
+      PetscReal     filter_tol = 3e-15;
       PetscInt      rstart, rend;
       MPI_Comm      comm;
       PetscMPIInt   comm_size;
