@@ -138,12 +138,16 @@ module air_data_type_routines
       integer, intent(in)                     :: max_levels
 
       type(air_options) :: options
+      type(tIS), allocatable, dimension(:) :: user_is_fine
       ! ~~~~~~
 
-      ! Destroying resets all the options to their defaults
+      ! Destroying resets all the options to their defaults and destroys any user CF splitting,
+      ! so keep both
       options = air_data%options
+      if (allocated(air_data%user_is_fine)) call move_alloc(air_data%user_is_fine, user_is_fine)
       call destroy_air_data(air_data)
       air_data%options = options
+      if (allocated(user_is_fine)) call move_alloc(user_is_fine, air_data%user_is_fine)
       air_data%options%max_levels = max_levels
       call create_air_data(air_data)
 
@@ -435,9 +439,18 @@ module air_data_type_routines
       type(air_multigrid_data), intent(inout) :: air_data
 
       integer :: our_level, i_loc
+      PetscErrorCode :: ierr
       ! ~~~~~~
 
       call reset_air_data(air_data)
+
+      ! Destroy any F points the user gave
+      if (allocated(air_data%user_is_fine)) then
+         do our_level = 1, size(air_data%user_is_fine)
+            call ISDestroy(air_data%user_is_fine(our_level), ierr)
+         end do
+         deallocate(air_data%user_is_fine)
+      end if
 
       ! Now set the options back to the default
       air_data%options%print_stats_timings = .FALSE.

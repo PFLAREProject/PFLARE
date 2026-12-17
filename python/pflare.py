@@ -147,6 +147,7 @@ pcair_set_strong_threshold             = pflare_defs.pcair_set_strong_threshold
 pcair_set_ddc_its                      = pflare_defs.pcair_set_ddc_its
 pcair_set_ddc_fraction                 = pflare_defs.pcair_set_ddc_fraction
 pcair_set_cf_splitting_type            = pflare_defs.pcair_set_cf_splitting_type
+pcair_set_cf_splitting_is              = pflare_defs.pcair_set_cf_splitting_is
 pcair_set_max_luby_steps               = pflare_defs.pcair_set_max_luby_steps
 pcair_set_smooth_type                  = pflare_defs.pcair_set_smooth_type
 pcair_set_diag_scale_polys             = pflare_defs.pcair_set_diag_scale_polys

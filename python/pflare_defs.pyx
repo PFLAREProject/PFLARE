@@ -140,6 +140,7 @@ cdef extern:
 	PetscErrorCode PCAIRSetDDCIts(PetscPC pc, PetscInt its)
 	PetscErrorCode PCAIRSetDDCFraction(PetscPC pc, PetscReal frac)
 	PetscErrorCode PCAIRSetCFSplittingType(PetscPC pc, int algo)
+	PetscErrorCode PCAIRSetCFSplittingIS(PetscPC pc, PetscInt level, PetscIS is_fine)
 	PetscErrorCode PCAIRSetMaxLubySteps(PetscPC pc, PetscInt steps)
 	PetscErrorCode PCAIRSetSmoothType(PetscPC pc, const char *input_string)
 	PetscErrorCode PCAIRSetDiagScalePolys(PetscPC pc, PetscBool scale)
@@ -635,6 +636,25 @@ cpdef pcair_set_ddc_fraction(PC pc, double frac):
 
 cpdef pcair_set_cf_splitting_type(PC pc, int algo):
 	CHKERR(PCAIRSetCFSplittingType(pc.pc, algo))
+
+cpdef pcair_set_cf_splitting_is(PC pc, int level, IS is_fine=None):
+	"""Give the F points of the CF splitting on a level, every other local row is a C point.
+
+	Parameters
+	----------
+	pc : PC
+	    A PCAIR preconditioner.
+	level : int
+	    The level, counted down from the top grid, which is level 0.
+	is_fine : IS or None
+	    The global indices of the F points on this rank, which must be locally
+	    owned rows of the matrix on that level. None removes the F points given
+	    for that level, so it uses the normal CF splitting.
+	"""
+	cdef PetscIS is_c = NULL
+	if is_fine is not None:
+		is_c = is_fine.iset
+	CHKERR(PCAIRSetCFSplittingIS(pc.pc, <PetscInt>level, is_c))
 
 cpdef pcair_set_max_luby_steps(PC pc, int steps):
 	CHKERR(PCAIRSetMaxLubySteps(pc.pc, <PetscInt>steps))

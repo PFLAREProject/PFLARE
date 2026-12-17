@@ -136,6 +136,26 @@ To enforce a fixed diagonal dominance ratio, set `-pc_air_cf_splitting_type diag
 
 The compatible relaxation splitting (`-pc_air_cf_splitting_type cr`, or `algorithm = CF_CR`) similarly reuses `-pc_air_strong_threshold` as the target CR rate. The `max_luby_steps`, `ddc_its` and `ddc_fraction` arguments are ignored for `cr`.
 
+#### User-defined CF splittings
+
+Where the structure of a problem is known, the F points on any level of the PCAIR hierarchy can be given directly with `PCAIRSetCFSplittingIS`. Every other local row of that level is a C point, and the levels without F points given use the CF splitting set by `-pc_air_cf_splitting_type`. For example, on a structured grid a red-black splitting on the top grid gives exactly half the points as F points, with a (block) diagonal $\mathbf{A}_\textrm{ff}$ whenever the F points only couple to their face neighbours (e.g., a 5 or 7 point finite difference stencil, or upwind DG with face coupling). The random measure used by the PMISR based splittings never produces this pattern; on a structured grid they give an independent set with around 36% (2D) or 32% (3D) of the points as F points.
+
+The level counts down from the top grid, which is level 0, and the F points are given as the global indices of locally owned rows of that level's matrix, in any order. The rows of the matrix on level $l > 0$ are the C points of level $l - 1$ in the same order on each rank, unless processor agglomeration has repartitioned it. `PCAIR` keeps a reference to the IS, which is kept through `PCReset`, and giving a `NULL` IS removes the F points for that level. With Kokkos the C points are found on the device.
+
+in Fortran:
+
+     call PCAIRSetCFSplittingIS(pc, level, is_fine, ierr)
+
+or in C:
+
+     ierr = PCAIRSetCFSplittingIS(pc, level, is_fine);
+
+or in Python with petsc4py:
+
+     pflare.pcair_set_cf_splitting_is(pc, level, is_fine)
+
+The structured grid tests `tests/adv_diff_fd.c`, `tests/adv_dg_upwind.c` and `tests/adv_diff_cg_supg.c` give a red-black splitting on the top one or two levels with `-cf_split_redblack n` (see `tests/redblack_cf.h`).
+
 ### Diagonally dominant submatrix extraction
 
 PFLARE also provides a standalone convenience routine to extract a diagonally dominant submatrix from a PETSc matrix, enforced to have a row-wise diagonal dominance ratio of less than `max_dd_ratio`. This works in serial, parallel and with Kokkos (and hence GPUs).

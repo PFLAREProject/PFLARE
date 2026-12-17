@@ -9,7 +9,7 @@ module cf_splitting
    use sabs, only: generate_sabs
    use iso_c_binding
    use c_petsc_interfaces, only: create_cf_is_kokkos, delete_device_cf_markers, delete_device_diag_dom_ratio, &
-            copy_cf_markers_d2h
+            copy_cf_markers_d2h, cf_markers_from_fine_is_kokkos
    use aggregation, only: generate_serial_aggregation
    use petsc_helper, only: MatAXPYWrapper, MatSetAllValues, kokkos_debug, remove_small_from_sparse, MatGetTypeEffective
 
@@ -536,6 +536,115 @@ module cf_splitting
       deallocate(cf_markers_local)
 
    end subroutine compute_cf_splitting 
+
+! -------------------------------------------------------------------------------------------------------------------------------
+
+   subroutine cf_splitting_from_fine_is(input_mat, is_fine_user, is_fine, is_coarse)
+
+      ! Creates the F and C point ISs from F points given by the user, the C points
+      ! are all the other local rows
+      ! is_fine_user holds the global indices of locally owned rows, in any order and
+      ! duplicates are allowed. is_fine and is_coarse are always built in the same
+      ! (sorted, unique) form as from compute_cf_splitting
+      ! With Kokkos matrices the complement is computed on the device
+
+      ! ~~~~~~
+      type(tMat), target, intent(in)      :: input_mat
+      type(tIS), intent(in)               :: is_fine_user
+      type(tIS), intent(inout)            :: is_fine, is_coarse
+
+      PetscErrorCode :: ierr
+      integer :: errorcode
+      PetscInt :: local_rows, local_cols, global_row_start, global_row_end_plus_one
+      PetscInt :: n_fine_user, min_index, max_index, i_loc
+      PetscInt, dimension(:), pointer :: is_pointer
+      integer, dimension(:), allocatable :: cf_markers_local
+      logical :: on_device
+#if defined(PETSC_HAVE_KOKKOS)
+      MatType :: mat_type
+      integer(c_long_long) :: A_array, is_user_array, is_fine_array, is_coarse_array
+      type(tIS) :: is_fine_kokkos, is_coarse_kokkos
+      PetscBool :: fine_equal, coarse_equal
+#endif
+      ! ~~~~~~
+
+      call MatGetLocalSize(input_mat, local_rows, local_cols, ierr)
+      call MatGetOwnershipRange(input_mat, global_row_start, global_row_end_plus_one, ierr)
+
+      ! Every index has to be one of our local rows
+      ! The min and max are stored by the IS so this is cheap
+      call ISGetLocalSize(is_fine_user, n_fine_user, ierr)
+      if (n_fine_user > 0) then
+         call ISGetMinMax(is_fine_user, min_index, max_index, ierr)
+         if (min_index < global_row_start .OR. max_index >= global_row_end_plus_one) then
+            print *, "The F points given by PCAIRSetCFSplittingIS must be locally owned rows of that level, ", &
+                  "indices are in [", min_index, ",", max_index, "] but the local rows are [", &
+                  global_row_start, ",", global_row_end_plus_one - 1, "]"
+            call MPI_Abort(MPI_COMM_WORLD, MPI_ERR_OTHER, errorcode)
+         end if
+      end if
+
+      on_device = .FALSE.
+#if defined(PETSC_HAVE_KOKKOS)
+      call MatGetTypeEffective(input_mat, mat_type, ierr)
+      if (mat_type == MATMPIAIJKOKKOS .OR. mat_type == MATSEQAIJKOKKOS .OR. &
+            mat_type == MATAIJKOKKOS) on_device = .TRUE.
+#endif
+
+      ! On the host (or to compare against when debugging Kokkos)
+      if (.NOT. on_device .OR. kokkos_debug()) then
+         allocate(cf_markers_local(local_rows))
+         cf_markers_local = C_POINT
+         if (n_fine_user > 0) then
+            call ISGetIndices(is_fine_user, is_pointer, ierr)
+            do i_loc = 1, n_fine_user
+               cf_markers_local(is_pointer(i_loc) - global_row_start + 1) = F_POINT
+            end do
+            call ISRestoreIndices(is_fine_user, is_pointer, ierr)
+         end if
+         call create_cf_is(input_mat, cf_markers_local, is_fine, is_coarse)
+         deallocate(cf_markers_local)
+      end if
+
+#if defined(PETSC_HAVE_KOKKOS)
+      if (on_device) then
+
+         A_array = input_mat%v
+         is_user_array = is_fine_user%v
+         ! Build the device cf_markers from the F points
+         call cf_markers_from_fine_is_kokkos(A_array, is_user_array)
+
+         ! Create the host is_fine and is_coarse based on device cf_markers
+         is_fine_array = is_fine_kokkos%v
+         is_coarse_array = is_coarse_kokkos%v
+         call create_cf_is_kokkos(A_array, is_fine_array, is_coarse_array)
+         is_fine_kokkos%v = is_fine_array
+         is_coarse_kokkos%v = is_coarse_array
+
+         if (kokkos_debug()) then
+            call ISEqual(is_fine, is_fine_kokkos, fine_equal, ierr)
+            if (.NOT. fine_equal) then
+               print *, "Kokkos and CPU versions of cf_splitting_from_fine_is for fine do not match"
+               call MPI_Abort(MPI_COMM_WORLD, MPI_ERR_OTHER, errorcode)
+            end if
+            call ISEqual(is_coarse, is_coarse_kokkos, coarse_equal, ierr)
+            if (.NOT. coarse_equal) then
+               print *, "Kokkos and CPU versions of cf_splitting_from_fine_is for coarse do not match"
+               call MPI_Abort(MPI_COMM_WORLD, MPI_ERR_OTHER, errorcode)
+            end if
+            call ISDestroy(is_fine_kokkos, ierr)
+            call ISDestroy(is_coarse_kokkos, ierr)
+         else
+            is_fine = is_fine_kokkos
+            is_coarse = is_coarse_kokkos
+         end if
+
+         ! Destroys the device cf_markers_local
+         call delete_device_cf_markers()
+      end if
+#endif
+
+   end subroutine cf_splitting_from_fine_is
    
 ! -------------------------------------------------------------------------------------------------------------------------------
 

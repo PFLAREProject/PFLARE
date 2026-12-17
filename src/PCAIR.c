@@ -109,6 +109,7 @@ PETSC_EXTERN void PCAIRSetStrongThreshold_c(PC *pc, PetscReal input_real);
 PETSC_EXTERN void PCAIRSetDDCIts_c(PC *pc, PetscInt input_int);
 PETSC_EXTERN void PCAIRSetDDCFraction_c(PC *pc, PetscReal input_real);
 PETSC_EXTERN void PCAIRSetCFSplittingType_c(PC *pc, CFSplittingType cf_splitting_type);
+PETSC_EXTERN void PCAIRSetCFSplittingIS_c(PC *pc, PetscInt level, IS *is_fine);
 PETSC_EXTERN void PCAIRSetMaxLubySteps_c(PC *pc, PetscInt input_int);
 PETSC_EXTERN void PCAIRSetSmoothType_c(PC *pc, const char* input_string);
 PETSC_EXTERN void PCAIRSetDiagScalePolys_c(PC *pc, PetscBool input_bool);
@@ -2223,6 +2224,46 @@ PETSC_EXTERN PetscErrorCode PCAIRSetCFSplittingType(PC pc, CFSplittingType cf_sp
    PetscFunctionBegin;
    PetscCall(PCAIRCheckType(pc));
    PCAIRSetCFSplittingType_c(&pc, cf_splitting_type);
+   PetscFunctionReturn(PETSC_SUCCESS);
+}
+/*@
+  PCAIRSetCFSplittingIS - Gives the F points of the coarse/fine (CF) splitting used by `PCAIR` on a level
+
+  Logically Collective
+
+  Input Parameters:
++ pc      - the `PCAIR` preconditioner context
+. level   - the level, counted down from the top grid, which is level 0
+- is_fine - the global indices of the F points on this rank, or `NULL` to remove the F points given for this level
+
+  Level: advanced
+
+  Notes:
+  Every local row of the matrix on that level that is not in is_fine is a C point. The indices must be locally
+  owned rows of that level's matrix; they can be in any order and duplicates are ignored. `PCAIR` keeps a reference
+  to is_fine, so it can be destroyed after this call, and keeps it through `PCReset()`. Setting it rebuilds the hierarchy
+  at the next `PCSetUp()`.
+
+  Any level without F points given uses the CF splitting set by `PCAIRSetCFSplittingType()`, so for example the F points can be given
+  on the top grid only, where the structure of the problem is known (e.g., a red-black splitting on a structured grid). No
+  further processing is applied to the F points given (e.g., the second pass DDC cleanup), and `PCAIR` doesn't assume Aff is diagonal.
+
+  Unlike `PCAIRGetPolyCoeffs()`, level counts from the top grid down, as the number of levels isn't known before `PCSetUp()`.
+  The matrix on level 0 is the Pmat. The rows of the matrix on level l > 0 are the C points of level l - 1, in the same order
+  on each rank, unless processor agglomeration has repartitioned that matrix (see `PCAIRSetProcessorAgglom()`). A level past the
+  bottom of the hierarchy is ignored.
+
+  With Kokkos matrices the C points are found on the device.
+
+.seealso: [](ch_ksp), `PCAIR`, `PCAIRSetCFSplittingType()`, `CFSplittingType`
+@*/
+PETSC_EXTERN PetscErrorCode PCAIRSetCFSplittingIS(PC pc, PetscInt level, IS is_fine)
+{
+   PetscFunctionBegin;
+   PetscCall(PCAIRCheckType(pc));
+   PetscCheck(level >= 0, PetscObjectComm((PetscObject)pc), PETSC_ERR_ARG_OUTOFRANGE, "Level %" PetscInt_FMT " must be at least 0", level);
+   if (is_fine) PetscValidHeaderSpecific(is_fine, IS_CLASSID, 3);
+   PCAIRSetCFSplittingIS_c(&pc, level, &is_fine);
    PetscFunctionReturn(PETSC_SUCCESS);
 }
 /*@

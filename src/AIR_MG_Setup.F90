@@ -2,7 +2,7 @@ module air_mg_setup
 
    use petscksp
    use constrain_z_or_w, only: get_near_nullspace, smooth_near_nullspace
-   use cf_splitting, only: compute_cf_splitting, CF_PMISR_DDC, CF_DIAG_DOM
+   use cf_splitting, only: compute_cf_splitting, cf_splitting_from_fine_is, CF_PMISR_DDC, CF_DIAG_DOM
    use pmisr_module, only: pmisr_measure_cache_begin, pmisr_measure_cache_end
    use matshell_data_type, only: mat_ctxtype
    use pflare_parameters, only: &
@@ -343,7 +343,16 @@ module air_mg_setup
          cf_split_reused = air_data%allocated_is(our_level)
 
          ! Are we reusing our CF splitting
-         if (.NOT. cf_split_reused .AND. .NOT. auto_truncated) then
+         if (.NOT. cf_split_reused .AND. .NOT. auto_truncated .AND. &
+               user_cf_splitting(air_data, our_level)) then
+
+            ! The user has given the F points on this level
+            call cf_splitting_from_fine_is(air_data%coarse_matrix(our_level), &
+                  air_data%user_is_fine(our_level), &
+                  air_data%IS_fine_index(our_level), air_data%IS_coarse_index(our_level))
+            air_data%allocated_is(our_level) = .TRUE.
+
+         else if (.NOT. cf_split_reused .AND. .NOT. auto_truncated) then
 
             ! Do the CF splitting
             ! The cr_* arguments only apply to the CF_CR splitting - the CR
@@ -521,6 +530,7 @@ module air_mg_setup
 
                ! Same reasoning as the check below for when Aff has to be diagonal
                if (air_data%options%strong_threshold == 0d0 .AND. &
+                     .NOT. user_cf_splitting(air_data, our_level) .AND. &
                      (air_data%options%cf_splitting_type == CF_PMISR_DDC .OR. &
                       air_data%options%cf_splitting_type == CF_DIAG_DOM)) then
                   aff_diag_direct = .TRUE.
@@ -571,9 +581,11 @@ module air_mg_setup
          ! That is not true for the other CF splittings (e.g., PMIS gives
          ! independent C points, aggregation has connected F points and 
          ! CR uses the strong threshold as a target rate), so we have to check
+         ! Neither is it true for F points the user gave
          call MatGetType(air_data%A_ff(our_level), mat_type_aff, ierr)
          if (mat_type_aff == MATDIAGONAL .OR. &
                (air_data%options%strong_threshold == 0d0 .AND. &
+                  .NOT. user_cf_splitting(air_data, our_level) .AND. &
                   (air_data%options%cf_splitting_type == CF_PMISR_DDC .OR. &
                    air_data%options%cf_splitting_type == CF_DIAG_DOM))) then
             check_diag_only = .FALSE.
@@ -1627,6 +1639,24 @@ module air_mg_setup
       if (air_data%options%print_stats_timings) call print_stats(air_data, pcmg_input)   
 
    end subroutine setup_air_pcmg       
+
+! -------------------------------------------------------------------------------------------------------------------------------
+
+   logical function user_cf_splitting(air_data, our_level)
+
+      ! Has the user given the F points on this level (PCAIRSetCFSplittingIS)
+
+      ! ~~~~~~
+      type(air_multigrid_data), intent(in) :: air_data
+      integer, intent(in)                  :: our_level
+      ! ~~~~~~
+
+      user_cf_splitting = .FALSE.
+      if (.NOT. allocated(air_data%user_is_fine)) return
+      if (our_level > size(air_data%user_is_fine)) return
+      user_cf_splitting = .NOT. PetscObjectIsNull(air_data%user_is_fine(our_level))
+
+   end function user_cf_splitting
    
 ! -------------------------------------------------------------------------------------------------------------------------------
 

@@ -56,6 +56,7 @@ All options can be set either through command line arguments or programmatically
    | ``-pc_air_max_luby_steps``  |  PCAIRGetMaxLubySteps  PCAIRSetMaxLubySteps  | If using CF splitting type pmisr_ddc, diag_dom, pmis, or pmis_dist2, this is the maximum number of Luby steps to use. If negative, use as many steps as necessary | -1 |   
    | ``-pc_air_ddc_its``  |  PCAIRGetDDCIts  PCAIRSetDDCIts  | If using CF splitting type pmisr_ddc, this is the number of iterations of DDC performed | 1 |   
    | ``-pc_air_ddc_fraction``  |  PCAIRGetDDCFraction  PCAIRSetDDCFraction  | If using CF splitting type pmisr_ddc, this is the local fraction of F points to convert to C points based on diagonal dominance. If negative, any row which has a diagonal dominance ratio greater than or equal to the absolute value will be converted from F to C | 0.1 |
+   | N/A  |  PCAIRSetCFSplittingIS  | The F points of the CF splitting on a given level, every other local row is a C point. Levels without F points given use the CF splitting type above, see [CF splittings](new_methods.md#user-defined-cf-splittings) | N/A |
 
 #### Approximate inverse options
 

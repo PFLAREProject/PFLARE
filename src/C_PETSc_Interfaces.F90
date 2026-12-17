@@ -437,6 +437,17 @@ module c_petsc_interfaces
 
    interface   
       
+      subroutine cf_markers_from_fine_is_kokkos(A_array, is_fine_array) &
+         bind(c, name="cf_markers_from_fine_is_kokkos")
+         use iso_c_binding
+         integer(c_long_long) :: A_array
+         integer(c_long_long) :: is_fine_array
+      end subroutine cf_markers_from_fine_is_kokkos
+
+   end interface   
+
+   interface   
+      
       subroutine delete_device_cf_markers() &
          bind(c, name="delete_device_cf_markers")
          use iso_c_binding

@@ -246,6 +246,7 @@ PETSC_EXTERN PetscErrorCode PCAIRSetStrongThreshold(PC, PetscReal);
 PETSC_EXTERN PetscErrorCode PCAIRSetDDCIts(PC, PetscInt);
 PETSC_EXTERN PetscErrorCode PCAIRSetDDCFraction(PC, PetscReal);
 PETSC_EXTERN PetscErrorCode PCAIRSetCFSplittingType(PC, CFSplittingType);
+PETSC_EXTERN PetscErrorCode PCAIRSetCFSplittingIS(PC, PetscInt, IS);
 PETSC_EXTERN PetscErrorCode PCAIRSetMaxLubySteps(PC, PetscInt);
 PETSC_EXTERN PetscErrorCode PCAIRSetSmoothType(PC, const char *);
 PETSC_EXTERN PetscErrorCode PCAIRSetDiagScalePolys(PC, PetscBool);

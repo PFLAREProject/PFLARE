@@ -70,6 +70,46 @@ PETSC_INTERN void delete_device_diag_dom_ratio()
 
 //------------------------------------------------------------------------------------------------------------------------
 
+// Builds the global cf_markers_local_d from F points given as the global indices of locally owned
+// rows (in any order, duplicates allowed), every other local row is a C point
+// The caller has already checked the indices are local rows
+PETSC_INTERN void cf_markers_from_fine_is_kokkos(Mat *input_mat, IS *is_fine)
+{
+   PetscInt local_rows, local_cols, global_row_start, global_row_end_plus_one, n_fine;
+   PetscCallVoid(MatGetLocalSize(*input_mat, &local_rows, &local_cols));
+   PetscCallVoid(MatGetOwnershipRange(*input_mat, &global_row_start, &global_row_end_plus_one));
+   PetscCallVoid(ISGetLocalSize(*is_fine, &n_fine));
+   auto exec = PetscGetKokkosExecutionSpace();
+
+   // Everything starts as a C point
+   cf_markers_local_d = intKokkosView("cf_markers_local_d", local_rows);
+   intKokkosView cf_markers_d = cf_markers_local_d;
+   Kokkos::deep_copy(exec, cf_markers_d, 1); // C_POINT == 1
+
+   if (n_fine > 0) {
+      // The IS lives on the host so its indices have to come over
+      const PetscInt *is_indices = nullptr;
+      PetscCallVoid(ISGetIndices(*is_fine, &is_indices));
+      PetscIntConstKokkosViewHost is_fine_h(is_indices, n_fine);
+      PetscIntKokkosView is_fine_d("is_fine_d", n_fine);
+      Kokkos::deep_copy(exec, is_fine_d, is_fine_h);
+      PetscCallVoid(PetscLogCpuToGpu(n_fine * sizeof(PetscInt)));
+
+      // Mark the F points
+      Kokkos::parallel_for(
+         Kokkos::RangePolicy<>(exec, 0, n_fine), KOKKOS_LAMBDA(PetscInt i) {
+            cf_markers_d(is_fine_d(i) - global_row_start) = -1; // F_POINT == -1
+      });
+      // The host indices have to stay valid until the copy is done
+      exec.fence();
+      PetscCallVoid(ISRestoreIndices(*is_fine, &is_indices));
+   }
+   // Ensure we're done before we exit
+   exec.fence();
+}
+
+//------------------------------------------------------------------------------------------------------------------------
+
 // Creates the device local indices for F or C points based on the global cf_markers_local_d
 PETSC_INTERN void create_cf_is_device_kokkos(Mat *input_mat, const int match_cf, PetscIntKokkosView &is_local_d)
 {

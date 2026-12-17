@@ -40,6 +40,8 @@
      Can normalise velocity with -unit_velocity (default true) so that we have a unit velocity.
        If any of u,v,w are set explicitly then unit velocity will be disabled
      Can control domain size in each direction with -L_x, -L_y, -L_z (default 1.0)
+     Can give PCAIR a red-black CF splitting on the top n levels with -cf_split_redblack n (n = 1, or 2 in 2D),
+       see redblack_cf.h
      Can write the solution to a VTK structured grid file with -vec_view vtk:solution.vts
        (note: DMDA is a structured mesh so PETSc produces .vts, not .vtu)
 
@@ -54,6 +56,7 @@ static char help[] = "Solves steady advection-diffusion with finite-difference o
 #include <petscvec.h>
 
 #include "pflare.h"
+#include "redblack_cf.h"
 
 // Helper function to compute velocity at a point.
 // dim: spatial dimension (2 or 3)
@@ -321,6 +324,31 @@ int main(int argc,char **argv)
   // Set the operator and options
   PetscCall(KSPSetOperators(ksp,A,A));
   PetscCall(KSPSetFromOptions(ksp));
+
+  // Give PCAIR a red-black CF splitting on the top n levels (-cf_split_redblack n)
+  PetscInt redblack_levels = 0;
+  PetscCall(PetscOptionsGetInt(NULL, NULL, "-cf_split_redblack", &redblack_levels, NULL));
+  if (redblack_levels > 0) {
+    PetscInt   xs, ys, zs, xm, ym, zm, rstart, *coords, r = 0;
+    PetscBool  is_air;
+    PetscCall(KSPGetPC(ksp, &pc));
+    PetscCall(PetscObjectTypeCompare((PetscObject)pc, PCAIR, &is_air));
+    PetscCheck(is_air, PETSC_COMM_WORLD, PETSC_ERR_ARG_WRONGSTATE, "-cf_split_redblack needs -pc_type air");
+    // The DMDA global ordering is lexicographic within each rank's block
+    PetscCall(DMDAGetCorners(da, &xs, &ys, &zs, &xm, &ym, &zm));
+    PetscCall(MatGetOwnershipRange(A, &rstart, NULL));
+    PetscCall(PetscMalloc1(3 * xm * ym * zm, &coords));
+    for (PetscInt k = zs; k < zs + zm; k++) {
+      for (PetscInt j = ys; j < ys + ym; j++) {
+        for (PetscInt i = xs; i < xs + xm; i++) {
+          coords[3 * r] = i; coords[3 * r + 1] = j; coords[3 * r + 2] = k;
+          r++;
+        }
+      }
+    }
+    PetscCall(SetRedBlackCFSplitting(pc, redblack_levels, dim, xm * ym * zm, rstart, coords));
+    PetscCall(PetscFree(coords));
+  }
   PetscCall(KSPSetInitialGuessNonzero(ksp, PETSC_TRUE));
 
   // Diagonally scale our matrix 

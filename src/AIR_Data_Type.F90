@@ -377,6 +377,11 @@ module air_data_type
       logical, allocatable, dimension(:)                 :: repartitioned
       logical, allocatable, dimension(:)                 :: allocated_matrices_A_ff, allocated_matrices_A_cc 
       logical, allocatable, dimension(:)                 :: allocated_is
+      ! F points given by the user for a level (PCAIRSetCFSplittingIS), indexed by our_level
+      ! A null IS means that level uses the normal CF splitting. This is set like an option,
+      ! so a reset keeps it and only destroy_air_data destroys it. It grows as needed, so
+      ! is independent of max_levels
+      type(tIS), allocatable, dimension(:)               :: user_is_fine
 
       ! Coarse matrices on each level
       type(tMat), allocatable, dimension(:)              :: coarse_matrix

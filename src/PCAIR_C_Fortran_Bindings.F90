@@ -1402,6 +1402,32 @@ module pcair_c_fortran_bindings
 
 ! -------------------------------------------------------------------------------------------------------------------------------
 
+   subroutine PCAIRSetCFSplittingIS_c(pc_ptr, level, is_ptr) bind(C, name='PCAIRSetCFSplittingIS_c')
+
+      ! is_ptr is 0 for a NULL IS
+
+      ! ~~~~~~~~
+      integer(c_long_long), intent(inout)   :: pc_ptr
+      PetscInt, value, intent(in)           :: level
+      integer(c_long_long), intent(in)      :: is_ptr
+
+      type(tPC)                  :: pc
+      type(tIS)                  :: is_fine
+      PetscErrorCode             :: ierr
+      ! ~~~~~~~~
+
+      pc%v = pc_ptr
+      if (is_ptr == 0) then
+         is_fine = PETSC_NULL_IS
+      else
+         is_fine%v = is_ptr
+      end if
+      call PCAIRSetCFSplittingIS(pc, level, is_fine, ierr)
+
+   end subroutine PCAIRSetCFSplittingIS_c
+
+! -------------------------------------------------------------------------------------------------------------------------------
+
    subroutine PCAIRSetMaxLubySteps_c(pc_ptr, steps) bind(C, name='PCAIRSetMaxLubySteps_c')
 
       ! ~~~~~~~~

@@ -450,6 +450,8 @@ run_tests_no_load_short_serial:
 	@echo ""
 	@echo "Test AIRG with advection and fixed dd ratio"
 	./adv_diff_fd -da_grid_x 10 -da_grid_y 10 -pc_type air -ksp_max_it 4 -pc_air_cf_splitting_type diag_dom -pc_air_strong_threshold 0.9
+	@echo "Test AIRG with advection and a red-black CF splitting given on the top grid"
+	./adv_diff_fd -da_grid_x 17 -da_grid_y 17 -pc_type air -ksp_max_it 3 -cf_split_redblack 1
 	@echo "Test AIRG with coefficients calculated on subcomms with diagonal Aff"
 	./adv_diff_fd -da_grid_x 4 -da_grid_y 4 -pc_type air -ksp_max_it 2 -pc_air_subcomm -pc_air_strong_threshold 0 -pc_air_inverse_type arnoldi
 	@echo "Test AIRG improving W and Z with matrix-free and full smoothing inverses"
@@ -1072,6 +1074,18 @@ endif
 # ~~~~~~~~~~~
 # ~~~~~~~~~~~
 run_tests_no_load_serial:
+	@echo "Test AIRG with advection and a red-black CF splitting given on the top two grids"
+	./adv_diff_fd -da_grid_x 17 -da_grid_y 17 -pc_type air -ksp_max_it 4 -cf_split_redblack 2
+	./adv_diff_fd -da_grid_x 17 -da_grid_y 17 -pc_type air -ksp_max_it 4 -cf_split_redblack 2 -pc_air_cf_splitting_type diag_dom
+	@echo "Test AIRG with 3D advection and a red-black CF splitting given on the top grid"
+	./adv_diff_fd -dim 3 -da_grid_x 9 -da_grid_y 9 -da_grid_z 9 -pc_type air -ksp_max_it 3 -cf_split_redblack 1
+	@echo "Test AIRG with DG advection and a red-black CF splitting of the cells given on the top grids"
+	./adv_dg_upwind -dm_plex_simplex 0 -dm_refine 2 -pc_type air -ksp_max_it 3 -cf_split_redblack 1
+	./adv_dg_upwind -dm_plex_simplex 0 -dm_refine 2 -pc_type air -ksp_max_it 3 -cf_split_redblack 2
+	./adv_dg_upwind -dm_plex_simplex 0 -dm_plex_dim 3 -dm_plex_box_faces 4,4,4 -pc_type air -ksp_max_it 3 -cf_split_redblack 1
+	@echo "Test AIRG with SUPG CG advection and a red-black CF splitting given, where Aff isn't diagonal even with a zero strong threshold"
+	./adv_diff_cg_supg -dm_plex_simplex 0 -dm_refine 2 -pc_type air -ksp_max_it 4 -cf_split_redblack 1 -pc_air_strong_threshold 0
+	./adv_diff_cg_supg -dm_plex_simplex 0 -dm_refine 2 -adv_diff_petscspace_degree 2 -pc_type air -ksp_max_it 4 -cf_split_redblack 2
 	@echo "Test PCPFLAREINV adaptive newton basis built with an s-step Arnoldi that reaches the noise floor"
 	./ex6f_getcoeffs -m 8 -n 8 -pc_type pflareinv -pc_pflareinv_type newton_adaptive -pc_pflareinv_poly_order 40 \
 	 -pc_pflareinv_matrix_free -pc_pflareinv_arnoldi_block_size 4
@@ -1916,6 +1930,15 @@ run_tests_no_load_parallel:
 ifeq ($(PETSC_HAVE_MPIUNI),1)
 	@echo "No-load parallel tests skipped (PETSc configured without MPI)"
 else
+	@echo "Test AIRG with advection and a red-black CF splitting given on the top grids in parallel"
+	$(MPIEXEC) -n 2 ./adv_diff_fd -da_grid_x 17 -da_grid_y 17 -pc_type air -ksp_max_it 3 -cf_split_redblack 1
+	$(MPIEXEC) -n 4 ./adv_diff_fd -da_grid_x 17 -da_grid_y 17 -pc_type air -ksp_max_it 4 -cf_split_redblack 2 -pc_air_processor_agglom 0
+	$(MPIEXEC) -n 2 ./adv_diff_fd -dim 3 -da_grid_x 9 -da_grid_y 9 -da_grid_z 9 -pc_type air -ksp_max_it 3 -cf_split_redblack 1
+	$(MPIEXEC) -n 4 ./adv_dg_upwind -dm_plex_simplex 0 -dm_plex_box_faces 8,8 -dm_refine 1 -pc_type air -ksp_max_it 4 \
+	 -cf_split_redblack 2 -pc_air_processor_agglom 0
+	$(MPIEXEC) -n 2 ./adv_diff_cg_supg -dm_plex_simplex 0 -dm_refine 2 -pc_type air -ksp_max_it 4 -cf_split_redblack 1 -pc_air_strong_threshold 0
+	$(MPIEXEC) -n 3 ./adv_diff_cg_supg -dm_plex_simplex 0 -dm_plex_box_faces 8,8 -dm_refine 1 -adv_diff_petscspace_degree 2 -pc_type air \
+	 -ksp_max_it 5 -cf_split_redblack 1
 	@echo "Test processor agglomeration with the device partitioner in parallel"
 	$(MPIEXEC) -n 4 ./adv_diff_fd -da_grid_x 100 -da_grid_y 100 -pc_type air -ksp_rtol $(KSP_RTOL) -pc_air_processor_agglom \
 	 -pc_air_processor_agglom_type device

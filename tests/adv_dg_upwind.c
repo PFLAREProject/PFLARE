@@ -14,6 +14,8 @@
       Can read a gmsh file with          -dm_plex_filename
       Can specify basis function order   -adv_diff_petscspace_degree
       Specify inflow of 1 on bottom face -bottom_only_inflow_one
+      Give PCAIR a red-black CF splitting -cf_split_redblack n
+        on the top n levels (quad/hex only, steady solve only, n = 1, or 2 in 2D), see redblack_cf.h
       Can write out vtk solution with    -write_vtk
       Time dependent solve               -time_depend
 
@@ -123,6 +125,7 @@ static char help[] = "Solves steady advection with upwinded DG FEM.\n\n";
 
 #include "pflare.h"
 #include "dt_bands.h"
+#include "redblack_cf.h"
 
 /* -----------------------------------------------------------------------
    Application context
@@ -1758,6 +1761,69 @@ static PetscErrorCode TSMonitorWriteVTK(TS ts, PetscInt step, PetscReal time, Ve
 /* -----------------------------------------------------------------------
    main
    ----------------------------------------------------------------------- */
+
+/* -----------------------------------------------------------------------
+   Give PCAIR a red-black CF splitting on the top n_levels levels, with the
+   cells of a structured quad/hex mesh coloured by the parity of their
+   lattice coordinates, so every DOF in a cell has the same colour. The
+   upwind flux only couples cells that share a face, so the F cells are only
+   coupled to C cells and Aff is block diagonal (one block per F cell).
+   ----------------------------------------------------------------------- */
+static PetscErrorCode SetRedBlackCFSplittingDG(DM dm, PetscInt Nb, Mat A, KSP ksp, PetscInt n_levels)
+{
+  PC           pc;
+  PetscBool    is_air, simplex, isDG;
+  PetscSection gsec;
+  PetscInt     dim, cStart, cEnd, rstart, rend, nlocal, *coords, Nc;
+  PetscReal    gmin[3] = {0, 0, 0}, gmax[3] = {0, 0, 0};
+  const PetscScalar *array;
+  PetscScalar *cell_coords;
+
+  PetscFunctionBeginUser;
+  PetscCall(KSPGetPC(ksp, &pc));
+  PetscCall(PetscObjectTypeCompare((PetscObject)pc, PCAIR, &is_air));
+  PetscCheck(is_air, PETSC_COMM_WORLD, PETSC_ERR_ARG_WRONGSTATE, "-cf_split_redblack needs -pc_type air");
+  PetscCall(DMPlexIsSimplex(dm, &simplex));
+  PetscCheck(!simplex, PETSC_COMM_WORLD, PETSC_ERR_SUP, "-cf_split_redblack needs a structured quad/hex mesh");
+
+  PetscCall(DMGetDimension(dm, &dim));
+  PetscCall(DMGetBoundingBox(dm, gmin, gmax));
+  PetscCall(DMGetGlobalSection(dm, &gsec));
+  PetscCall(DMPlexGetHeightStratum(dm, 0, &cStart, &cEnd));
+  PetscCall(MatGetOwnershipRange(A, &rstart, &rend));
+  nlocal = rend - rstart;
+  PetscCall(PetscCalloc1(3 * nlocal, &coords));
+
+  for (PetscInt c = cStart; c < cEnd; c++) {
+    PetscInt goff;
+    PetscCall(PetscSectionGetOffset(gsec, c, &goff));
+    /* Not owned */
+    if (goff < 0) continue;
+
+    /* The cell's centre and size in each direction from its vertices */
+    PetscReal lo[3] = {PETSC_MAX_REAL, PETSC_MAX_REAL, PETSC_MAX_REAL};
+    PetscReal hi[3] = {PETSC_MIN_REAL, PETSC_MIN_REAL, PETSC_MIN_REAL};
+    PetscCall(DMPlexGetCellCoordinates(dm, c, &isDG, &Nc, &array, &cell_coords));
+    for (PetscInt v = 0; v < Nc / dim; v++) {
+      for (PetscInt d = 0; d < dim; d++) {
+        lo[d] = PetscMin(lo[d], PetscRealPart(cell_coords[v * dim + d]));
+        hi[d] = PetscMax(hi[d], PetscRealPart(cell_coords[v * dim + d]));
+      }
+    }
+    PetscCall(DMPlexRestoreCellCoordinates(dm, c, &isDG, &Nc, &array, &cell_coords));
+
+    for (PetscInt b = 0; b < Nb; b++) {
+      for (PetscInt d = 0; d < dim; d++) {
+        coords[3 * (goff - rstart + b) + d] = RedBlackLatticeIndex(lo[d], gmin[d], hi[d] - lo[d]);
+      }
+    }
+  }
+
+  PetscCall(SetRedBlackCFSplitting(pc, n_levels, dim, nlocal, rstart, coords));
+  PetscCall(PetscFree(coords));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
 int main(int argc, char **argv)
 {
   DM          dm;
@@ -2218,6 +2284,11 @@ int main(int argc, char **argv)
     PetscCall(KSPCreate(PETSC_COMM_WORLD, &ksp));
     PetscCall(KSPSetOperators(ksp, A, A));
     PetscCall(KSPSetFromOptions(ksp));
+    {
+      PetscInt redblack_levels = 0;
+      PetscCall(PetscOptionsGetInt(NULL, NULL, "-cf_split_redblack", &redblack_levels, NULL));
+      if (redblack_levels > 0) PetscCall(SetRedBlackCFSplittingDG(dm, Nb, A, ksp, redblack_levels));
+    }
     PetscCall(KSPSetInitialGuessNonzero(ksp, PETSC_TRUE));
     PetscCall(KSPSolve(ksp, b_rhs, x));
     PetscCall(PetscLogStagePop());

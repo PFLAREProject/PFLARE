@@ -2137,6 +2137,71 @@ module pcair_interfaces
 
 ! -------------------------------------------------------------------------------------------------------------------------------
 
+   subroutine PCAIRSetCFSplittingIS(pc, level, is_fine, ierr)
+
+      ! Gives the F points of the CF splitting on a level, every other local row is a C point
+      ! level counts down from the top grid, which is level 0
+      ! is_fine holds the global indices of locally owned rows of the matrix on that level
+      ! A null IS removes the F points given for that level, so it uses the normal CF splitting
+      ! The PC keeps a reference to is_fine
+
+      ! ~~~~~~~~
+      type(tPC), intent(inout)      :: pc
+      PetscInt, intent(in)          :: level
+      type(tIS), intent(in)         :: is_fine
+      PetscErrorCode, intent(out)   :: ierr
+
+      type(tPC)                             :: pc_shell
+      type(pc_air_multigrid_data), pointer  :: pc_air_data=>null()
+      type(tIS), allocatable, dimension(:)  :: temp_is
+      integer                               :: our_level, old_size
+      ! ~~~~~~~~
+
+      if (level < 0) then
+         ierr = PETSC_ERR_ARG_OUTOFRANGE
+         call PetscError(PETSC_COMM_SELF, ierr, PETSC_ERROR_INITIAL, &
+                  "The level must be at least 0")
+         return
+      end if
+      our_level = int(level) + 1
+
+      call PCAIRGetPCShell(pc, pc_shell)
+      call PCShellGetContext(pc_shell, pc_air_data, ierr)
+
+      ! Grow the storage if needed
+      old_size = 0
+      if (allocated(pc_air_data%air_data%user_is_fine)) old_size = size(pc_air_data%air_data%user_is_fine)
+      if (our_level > old_size) then
+         ! Nothing to remove
+         if (PetscObjectIsNull(is_fine)) then
+            ierr = 0
+            return
+         end if
+         allocate(temp_is(our_level))
+         if (old_size > 0) temp_is(1:old_size) = pc_air_data%air_data%user_is_fine(1:old_size)
+         if (allocated(pc_air_data%air_data%user_is_fine)) deallocate(pc_air_data%air_data%user_is_fine)
+         call move_alloc(temp_is, pc_air_data%air_data%user_is_fine)
+      end if
+
+      ! Take a reference before destroying the old one, in case they are the same
+      if (.NOT. PetscObjectIsNull(is_fine)) call PetscObjectReference(is_fine, ierr)
+      call ISDestroy(pc_air_data%air_data%user_is_fine(our_level), ierr)
+      if (PetscObjectIsNull(is_fine)) then
+         pc_air_data%air_data%user_is_fine(our_level) = PETSC_NULL_IS
+      else
+         pc_air_data%air_data%user_is_fine(our_level) = is_fine
+      end if
+
+      ! The hierarchy has to be rebuilt
+      call PCReset(pc_shell, ierr)
+      call PCReset_AIR_Shell(pc_shell, ierr)
+      call PCMarkNotSetUp_c(pc%v)
+      ierr = 0
+
+   end subroutine PCAIRSetCFSplittingIS
+
+! -------------------------------------------------------------------------------------------------------------------------------
+
    subroutine PCAIRSetMaxLubySteps(pc, steps, ierr) 
 
       ! ~~~~~~~~

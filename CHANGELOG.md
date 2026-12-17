@@ -6,6 +6,11 @@ for earlier changes please see the git history.
 
 ## Unreleased
 
+- New `PCAIRSetCFSplittingIS` (and `pcair_set_cf_splitting_is` in Python): gives the F points
+  of the CF splitting on any level of the PCAIR hierarchy, with every other local row a C point
+  (found on the device with Kokkos). Levels without F points given use `-pc_air_cf_splitting_type`.
+  For example, on a structured grid a red-black splitting can be given on the top grid; the
+  structured grid tests take `-cf_split_redblack n` to do this
 - New `newton_adaptive` inverse type for PCPFLAREINV and PCAIR: a Newton basis
   GMRES polynomial that drops any degree that does not reduce the residual and
   only adds extra roots where they do not make the polynomial worse

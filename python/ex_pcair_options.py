@@ -301,6 +301,59 @@ pflare.pcair_set_poly_order(pc_c, 2)
 check('c_poly_order_pinned', pflare.pcair_get_c_poly_order(pc_c), 6)
 pc_c.destroy()
 
+# -----------------------------------------------------------------------
+# F points given with pcair_set_cf_splitting_is
+# -----------------------------------------------------------------------
+def grid_complexity_after_setup(pc_in):
+    pc_in.setUp()
+    return pflare.pcair_get_grid_complexity(pc_in)
+
+# F points on the top two levels give a known hierarchy: all but 8 local rows of the top
+# grid are F points, so the second level has 8 rows per rank, and then all but the first
+# local row of the second level are F points, which leaves a coarse grid below the coarse
+# equation limit, so the second level is the bottom of a two level hierarchy
+# Processor agglomeration is off so the second level isn't repartitioned
+ksp_is = PETSc.KSP().create(comm=comm)
+ksp_is.setOperators(A, A)
+pc_is = ksp_is.getPC()
+pc_is.setType('air')
+pc_is.setFromOptions()
+pflare.pcair_set_processor_agglom(pc_is, False)
+is_top = PETSc.IS().createGeneral(list(range(Istart + 8, Iend)), comm=comm)
+pflare.pcair_set_cf_splitting_is(pc_is, 0, is_top)
+# PCAIR keeps its own reference
+is_top.destroy()
+second_start = 8 * rank
+is_second = PETSc.IS().createGeneral(list(range(second_start + 1, second_start + 8)), comm=comm)
+pflare.pcair_set_cf_splitting_is(pc_is, 1, is_second)
+is_second.destroy()
+gc_expected = 1.0 + 8 * comm.getSize() / (m * n)
+check('cf_splitting_is_grid_complexity', grid_complexity_after_setup(pc_is), gc_expected)
+check('cf_splitting_is_num_levels', pflare.pcair_get_num_levels(pc_is), 2)
+# The F points are kept through a reset
+pc_is.reset()
+pc_is.setOperators(A, A)
+check('cf_splitting_is_after_reset', grid_complexity_after_setup(pc_is), gc_expected)
+# None removes them
+pflare.pcair_set_cf_splitting_is(pc_is, 0, None)
+pflare.pcair_set_cf_splitting_is(pc_is, 1, None)
+gc_default = grid_complexity_after_setup(pc_is)
+if math.isclose(gc_default, gc_expected):
+    errors.append(f'cf_splitting_is_removed: grid complexity {gc_default} still {gc_expected}')
+
+# A red-black splitting of the five point Laplacian, with i + j odd as F points,
+# gives a diagonal Aff and has to converge
+red = [II for II in range(Istart, Iend) if ((II // n) + (II % n)) % 2 == 1]
+is_red = PETSc.IS().createGeneral(red, comm=comm)
+pflare.pcair_set_cf_splitting_is(pc_is, 0, is_red)
+is_red.destroy()
+ksp_is.setTolerances(rtol=1e-8, max_it=30)
+x.set(0.0)
+ksp_is.solve(b, x)
+if ksp_is.getConvergedReason() <= 0:
+    errors.append(f'cf_splitting_is_red_black: KSP did not converge (reason {ksp_is.getConvergedReason()})')
+ksp_is.destroy()
+
 if errors:
     if rank == 0:
         for e in errors:

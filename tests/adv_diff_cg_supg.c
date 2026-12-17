@@ -26,6 +26,8 @@
      Can control the direction of advection with -theta (pi/4 default), or by giving the -u and -v and -w directly
      If any of u,v,w are set then they will override the velocity and unit velocity will be disabled
      Can specify inflow of 1 on bottom face with -bottom_only_inflow_one (default false)
+     Can give PCAIR a red-black CF splitting on the top n levels with -cf_split_redblack n
+       (quad/hex, degree 1 or 2, n = 1, or 2 in 2D), see redblack_cf.h
 
 */
 
@@ -38,6 +40,7 @@ static char help[] = "Solves steady advection-diffusion FEM problem with SUPG st
 #include <math.h>
 
 #include "pflare.h"
+#include "redblack_cf.h"
 
 typedef struct {
   PetscReal alpha;                   // Diffusion coefficient
@@ -492,6 +495,93 @@ static PetscErrorCode SetupDiscretization(DM dm, const char name[], PetscErrorCo
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
+/* Give PCAIR a red-black CF splitting on the top n_levels levels, with the DOFs of a structured
+   quad/hex mesh coloured by the parity of their lattice coordinates. The DOFs of a degree p space
+   (p <= 2, with at most one DOF on each mesh point) live on a lattice with spacing h / p.
+   The constrained (Dirichlet) DOFs aren't in the matrix so are skipped */
+static PetscErrorCode SetRedBlackCFSplittingCG(DM dm, KSP ksp, Vec u, PetscInt n_levels)
+{
+  PC           pc;
+  PetscBool    is_air, simplex;
+  PetscSection gsec, csec;
+  PetscObject  obj;
+  PetscSpace   sp;
+  Vec          coords_loc;
+  const PetscScalar *xc;
+  PetscInt     dim, degree, pStart, pEnd, cStart, rstart, rend, nlocal, *coords;
+  PetscReal    gmin[3] = {0, 0, 0}, gmax[3] = {0, 0, 0}, h[3] = {1, 1, 1};
+
+  PetscFunctionBeginUser;
+  PetscCall(KSPGetPC(ksp, &pc));
+  PetscCall(PetscObjectTypeCompare((PetscObject)pc, PCAIR, &is_air));
+  PetscCheck(is_air, PETSC_COMM_WORLD, PETSC_ERR_ARG_WRONGSTATE, "-cf_split_redblack needs -pc_type air");
+  PetscCall(DMPlexIsSimplex(dm, &simplex));
+  PetscCheck(!simplex, PETSC_COMM_WORLD, PETSC_ERR_SUP, "-cf_split_redblack needs a structured quad/hex mesh");
+  PetscCall(DMGetField(dm, 0, NULL, &obj));
+  PetscCall(PetscFEGetBasisSpace((PetscFE)obj, &sp));
+  PetscCall(PetscSpaceGetDegree(sp, &degree, NULL));
+  PetscCheck(degree == 1 || degree == 2, PETSC_COMM_WORLD, PETSC_ERR_SUP, "-cf_split_redblack needs a degree 1 or 2 space");
+
+  PetscCall(DMGetDimension(dm, &dim));
+  PetscCall(DMGetBoundingBox(dm, gmin, gmax));
+  PetscCall(DMGetGlobalSection(dm, &gsec));
+  PetscCall(DMGetCoordinateSection(dm, &csec));
+  PetscCall(DMGetCoordinatesLocal(dm, &coords_loc));
+  PetscCall(VecGetArrayRead(coords_loc, &xc));
+  PetscCall(DMPlexGetChart(dm, &pStart, &pEnd));
+  PetscCall(VecGetOwnershipRange(u, &rstart, &rend));
+  nlocal = rend - rstart;
+  PetscCall(PetscCalloc1(3 * nlocal, &coords));
+
+  /* Average the coordinates of the vertices in the closure of a point */
+  #define CLOSURE_CENTRE(point, lo_out, hi_out, mid_out) \
+  do { \
+    PetscInt *cl = NULL, ncl, nv = 0, vStart, vEnd; \
+    PetscCall(DMPlexGetDepthStratum(dm, 0, &vStart, &vEnd)); \
+    for (PetscInt d = 0; d < dim; d++) { lo_out[d] = PETSC_MAX_REAL; hi_out[d] = PETSC_MIN_REAL; mid_out[d] = 0; } \
+    PetscCall(DMPlexGetTransitiveClosure(dm, point, PETSC_TRUE, &ncl, &cl)); \
+    for (PetscInt q = 0; q < 2 * ncl; q += 2) { \
+      if (cl[q] < vStart || cl[q] >= vEnd) continue; \
+      PetscInt coff; \
+      PetscCall(PetscSectionGetOffset(csec, cl[q], &coff)); \
+      for (PetscInt d = 0; d < dim; d++) { \
+        PetscReal xv = PetscRealPart(xc[coff + d]); \
+        lo_out[d] = PetscMin(lo_out[d], xv); hi_out[d] = PetscMax(hi_out[d], xv); mid_out[d] += xv; \
+      } \
+      nv++; \
+    } \
+    PetscCall(DMPlexRestoreTransitiveClosure(dm, point, PETSC_TRUE, &ncl, &cl)); \
+    for (PetscInt d = 0; d < dim; d++) mid_out[d] /= nv; \
+  } while (0)
+
+  /* The cell size, the mesh is uniform */
+  {
+    PetscReal lo[3], hi[3], mid[3];
+    PetscCall(DMPlexGetHeightStratum(dm, 0, &cStart, NULL));
+    CLOSURE_CENTRE(cStart, lo, hi, mid);
+    for (PetscInt d = 0; d < dim; d++) h[d] = (hi[d] - lo[d]) / degree;
+  }
+
+  for (PetscInt p = pStart; p < pEnd; p++) {
+    PetscInt dof, cdof, goff;
+    PetscCall(PetscSectionGetDof(gsec, p, &dof));
+    PetscCall(PetscSectionGetConstraintDof(gsec, p, &cdof));
+    PetscCall(PetscSectionGetOffset(gsec, p, &goff));
+    /* Constrained or not owned */
+    if (dof - cdof <= 0 || goff < 0) continue;
+    PetscCheck(dof == 1, PETSC_COMM_SELF, PETSC_ERR_SUP, "-cf_split_redblack needs at most one DOF on each mesh point");
+    PetscReal lo[3], hi[3], mid[3];
+    CLOSURE_CENTRE(p, lo, hi, mid);
+    for (PetscInt d = 0; d < dim; d++) coords[3 * (goff - rstart) + d] = RedBlackLatticeIndex(mid[d], gmin[d], h[d]);
+  }
+  #undef CLOSURE_CENTRE
+  PetscCall(VecRestoreArrayRead(coords_loc, &xc));
+
+  PetscCall(SetRedBlackCFSplitting(pc, n_levels, dim, nlocal, rstart, coords));
+  PetscCall(PetscFree(coords));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
 int main(int argc, char **argv)
 {
   DM     dm;   /* Problem specification */
@@ -535,6 +625,16 @@ int main(int argc, char **argv)
   // Only solving a linear problem for now
   PetscCall(SNESSetType(snes, SNESKSPONLY));
   PetscCall(SNESSetFromOptions(snes));
+
+  // Give PCAIR a red-black CF splitting on the top n levels (-cf_split_redblack n)
+  {
+    PetscInt redblack_levels = 0;
+    PetscCall(PetscOptionsGetInt(NULL, NULL, "-cf_split_redblack", &redblack_levels, NULL));
+    if (redblack_levels > 0) {
+      PetscCall(SNESGetKSP(snes, &ksp));
+      PetscCall(SetRedBlackCFSplittingCG(dm, ksp, u, redblack_levels));
+    }
+  }
 
   PetscCall(PetscLogStagePush(setup));
   PetscCall(SNESSetUp(snes));
