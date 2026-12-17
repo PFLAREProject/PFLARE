@@ -14,6 +14,9 @@
       Can read a gmsh file with          -dm_plex_filename
       Can specify basis function order   -adv_diff_petscspace_degree
       Specify inflow of 1 on bottom face -bottom_only_inflow_one
+      Give PCAIR a face type CF splitting  -cf_split_dg_face
+        on the top grid, the DOFs no other cell couples to are F points
+        (steady solve only, any mesh, Aff diagonal with -diag_scale)
       Give PCAIR a red-black CF splitting -cf_split_redblack n
         on the top n levels (quad/hex only, steady solve only, n = 1, or 2 in 2D), see redblack_cf.h
       Can write out vtk solution with    -write_vtk
@@ -1824,6 +1827,63 @@ static PetscErrorCode SetRedBlackCFSplittingDG(DM dm, PetscInt Nb, Mat A, KSP ks
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
+/* -----------------------------------------------------------------------
+   Give PCAIR a face type CF splitting on the top grid: the F points are the
+   DOFs that no other cell couples to. With the block diagonal scaling each
+   cell's diagonal block is the identity, and a cell only couples to the DOFs
+   of its upwind neighbours that lie on their (interior) outflow faces, so
+   with every other DOF an F point Aff is diagonal. Which DOFs those are is
+   read from the matrix, so this works for any velocity field and mesh. On a
+   structured quad/hex mesh with a constant velocity this is p^d / (p+1)^d of
+   the DOFs (plus those on the outflow boundary), more than the half given
+   by the red-black splitting of the cells once p >= 3 in 2D
+   ----------------------------------------------------------------------- */
+static PetscErrorCode SetFaceCFSplittingDG(Mat A, KSP ksp, PetscInt Nb)
+{
+  PC                 pc;
+  PetscBool          is_air;
+  PetscInt           rstart, rend, n_fine = 0, *fine;
+  Vec                referenced;
+  const PetscScalar *ref;
+  IS                 is_fine;
+
+  PetscFunctionBeginUser;
+  PetscCall(KSPGetPC(ksp, &pc));
+  PetscCall(PetscObjectTypeCompare((PetscObject)pc, PCAIR, &is_air));
+  PetscCheck(is_air, PETSC_COMM_WORLD, PETSC_ERR_ARG_WRONGSTATE, "-cf_split_dg_face needs -pc_type air");
+  PetscCall(MatGetOwnershipRange(A, &rstart, &rend));
+
+  /* Mark every column that a row in a different cell couples to
+     Each cell owns Nb consecutive rows, starting at a multiple of Nb */
+  PetscCall(VecCreateMPI(PetscObjectComm((PetscObject)A), rend - rstart, PETSC_DETERMINE, &referenced));
+  PetscCall(VecSet(referenced, 0.0));
+  for (PetscInt row = rstart; row < rend; row++) {
+    PetscInt           ncols;
+    const PetscInt    *cols;
+    const PetscScalar *vals;
+    PetscCall(MatGetRow(A, row, &ncols, &cols, &vals));
+    for (PetscInt k = 0; k < ncols; k++) {
+      if (cols[k] / Nb != row / Nb && vals[k] != 0.0) PetscCall(VecSetValue(referenced, cols[k], 1.0, INSERT_VALUES));
+    }
+    PetscCall(MatRestoreRow(A, row, &ncols, &cols, &vals));
+  }
+  PetscCall(VecAssemblyBegin(referenced));
+  PetscCall(VecAssemblyEnd(referenced));
+
+  PetscCall(PetscMalloc1(rend - rstart, &fine));
+  PetscCall(VecGetArrayRead(referenced, &ref));
+  for (PetscInt r = 0; r < rend - rstart; r++) {
+    if (PetscRealPart(ref[r]) == 0.0) fine[n_fine++] = rstart + r;
+  }
+  PetscCall(VecRestoreArrayRead(referenced, &ref));
+  PetscCall(VecDestroy(&referenced));
+
+  PetscCall(ISCreateGeneral(PetscObjectComm((PetscObject)A), n_fine, fine, PETSC_OWN_POINTER, &is_fine));
+  PetscCall(PCAIRSetCFSplittingIS(pc, 0, is_fine));
+  PetscCall(ISDestroy(&is_fine));
+  PetscFunctionReturn(PETSC_SUCCESS);
+}
+
 int main(int argc, char **argv)
 {
   DM          dm;
@@ -2288,6 +2348,10 @@ int main(int argc, char **argv)
       PetscInt redblack_levels = 0;
       PetscCall(PetscOptionsGetInt(NULL, NULL, "-cf_split_redblack", &redblack_levels, NULL));
       if (redblack_levels > 0) PetscCall(SetRedBlackCFSplittingDG(dm, Nb, A, ksp, redblack_levels));
+      PetscBool face_split = PETSC_FALSE;
+      PetscCall(PetscOptionsGetBool(NULL, NULL, "-cf_split_dg_face", &face_split, NULL));
+      PetscCheck(!(face_split && redblack_levels > 0), PETSC_COMM_WORLD, PETSC_ERR_ARG_INCOMP, "Give only one of -cf_split_redblack and -cf_split_dg_face");
+      if (face_split) PetscCall(SetFaceCFSplittingDG(A, ksp, Nb));
     }
     PetscCall(KSPSetInitialGuessNonzero(ksp, PETSC_TRUE));
     PetscCall(KSPSolve(ksp, b_rhs, x));

@@ -156,6 +156,8 @@ or in Python with petsc4py:
 
 The structured grid tests `tests/adv_diff_fd.c`, `tests/adv_dg_upwind.c` and `tests/adv_diff_cg_supg.c` give a red-black splitting on the top one or two levels with `-cf_split_redblack n` (see `tests/redblack_cf.h`).
 
+For upwind DG the F points can instead be chosen face by face: once each cell's diagonal block is scaled to the identity, a cell only couples to the DOFs of its upwind neighbours that lie on their outflow faces, so taking every DOF that no other cell couples to as an F point gives a diagonal $\mathbf{A}_\textrm{ff}$ on any mesh and velocity field. On a structured mesh with a constant velocity that is $p^d/(p+1)^d$ of the DOFs plus those on the outflow boundary. `tests/adv_dg_upwind.c` reads these DOFs from the matrix with `-cf_split_dg_face`.
+
 ### Diagonally dominant submatrix extraction
 
 PFLARE also provides a standalone convenience routine to extract a diagonally dominant submatrix from a PETSc matrix, enforced to have a row-wise diagonal dominance ratio of less than `max_dd_ratio`. This works in serial, parallel and with Kokkos (and hence GPUs).
