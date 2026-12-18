@@ -156,7 +156,7 @@ or in Python with petsc4py:
 
 The structured grid tests `tests/adv_diff_fd.c`, `tests/adv_dg_upwind.c` and `tests/adv_diff_cg_supg.c` give a red-black splitting on the top one or two levels with `-cf_split_redblack n` (see `tests/redblack_cf.h`).
 
-For upwind DG the F points can instead be chosen face by face: once each cell's diagonal block is scaled to the identity, a cell only couples to the DOFs of its upwind neighbours that lie on their outflow faces, so taking every DOF that no other cell couples to as an F point gives a diagonal $\mathbf{A}_\textrm{ff}$ on any mesh and velocity field. On a structured mesh with a constant velocity that is $p^d/(p+1)^d$ of the DOFs plus those on the outflow boundary. `tests/adv_dg_upwind.c` reads these DOFs from the matrix with `-cf_split_dg_face`.
+For upwind DG the F points can instead be chosen face by face: once each cell's diagonal block is scaled to the identity, a cell only couples to the DOFs of its upwind neighbours that lie on their outflow faces, so taking every DOF that no other cell couples to as an F point gives a diagonal $\mathbf{A}_\textrm{ff}$ on any mesh and velocity field. On a structured mesh with a constant velocity that is $p^d/(p+1)^d$ of the DOFs plus those on the outflow boundary. `tests/adv_dg_upwind.c` reads these DOFs from the matrix with `-cf_split_dg face`, and `tests/dg_cf_graph.h` describes the other splittings it builds from the cell graph of the matrix (`-cf_split_dg cells|cells_random|face_traces`), which combine cells whose DOFs are all F points with the face pattern, or red-black split the outflow face DOFs on the second level.
 
 ### Diagonally dominant submatrix extraction
 

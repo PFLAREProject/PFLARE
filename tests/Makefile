@@ -1083,11 +1083,21 @@ run_tests_no_load_serial:
 	./adv_dg_upwind -dm_plex_simplex 0 -dm_refine 2 -pc_type air -ksp_max_it 3 -cf_split_redblack 1
 	./adv_dg_upwind -dm_plex_simplex 0 -dm_refine 2 -pc_type air -ksp_max_it 3 -cf_split_redblack 2
 	./adv_dg_upwind -dm_plex_simplex 0 -dm_plex_dim 3 -dm_plex_box_faces 4,4,4 -pc_type air -ksp_max_it 3 -cf_split_redblack 1
-	@echo "Test AIRG with DG advection and a face type CF splitting given on the top grid (the DOFs no other cell couples to are F points)"
-	./adv_dg_upwind -dm_plex_simplex 0 -dm_refine 2 -pc_type air -ksp_max_it 3 -cf_split_dg_face
-	./adv_dg_upwind -dm_plex_simplex 0 -dm_refine 2 -adv_dg_petscspace_degree 3 -pc_type air -ksp_max_it 3 -cf_split_dg_face
-	./adv_dg_upwind -dm_plex_simplex 0 -dm_plex_dim 3 -dm_plex_box_faces 4,4,4 -pc_type air -ksp_max_it 3 -cf_split_dg_face
-	./adv_dg_upwind -dm_plex_simplex 0 -dm_refine 2 -curved_velocity -pc_type air -ksp_max_it 4 -cf_split_dg_face
+	@echo "Test AIRG with DG advection and CF splittings built from the cell graph of the matrix given on the top grids"
+	./adv_dg_upwind -dm_plex_simplex 0 -dm_refine 2 -pc_type air -ksp_max_it 3 -cf_split_dg face
+	./adv_dg_upwind -dm_plex_simplex 0 -dm_refine 2 -adv_dg_petscspace_degree 3 -pc_type air -ksp_max_it 3 -cf_split_dg face
+	./adv_dg_upwind -dm_plex_simplex 0 -dm_plex_dim 3 -dm_plex_box_faces 4,4,4 -pc_type air -ksp_max_it 3 -cf_split_dg face
+	./adv_dg_upwind -dm_plex_simplex 0 -dm_refine 2 -curved_velocity -pc_type air -ksp_max_it 4 -cf_split_dg face
+	./adv_dg_upwind -dm_plex_simplex 0 -dm_refine 2 -pc_type air -ksp_max_it 3 -cf_split_dg cells
+	./adv_dg_upwind -dm_plex_simplex 0 -dm_refine 2 -adv_dg_petscspace_degree 3 -pc_type air -ksp_max_it 4 -cf_split_dg cells
+	./adv_dg_upwind -dm_plex_simplex 0 -dm_refine 2 -pc_type air -ksp_max_it 3 -cf_split_dg cells_random
+	./adv_dg_upwind -dm_plex_simplex 0 -dm_refine 2 -pc_type air -ksp_max_it 3 -cf_split_dg face_traces
+	./adv_dg_upwind -dm_plex_simplex 0 -dm_plex_dim 3 -dm_plex_box_faces 4,4,4 -pc_type air -ksp_max_it 3 -cf_split_dg face_traces
+	./adv_dg_upwind -dm_plex_simplex 0 -dm_refine 2 -curved_velocity -pc_type air -ksp_max_it 3 -cf_split_dg face_traces
+	@echo "Test AIRG with DG advection on unstructured meshes and CF splittings built from the cell graph of the matrix"
+	./adv_dg_upwind -dm_plex_filename data/square_unstruc.msh -pc_type air -ksp_max_it 4 -cf_split_dg cells
+	./adv_dg_upwind -dm_plex_filename data/square_unstruc.msh -pc_type air -ksp_max_it 4 -cf_split_dg face_traces
+	./adv_dg_upwind -dm_plex_filename data/cube_unstruc.msh -pc_type air -ksp_max_it 4 -cf_split_dg cells
 	@echo "Test AIRG with SUPG CG advection and a red-black CF splitting given, where Aff isn't diagonal even with a zero strong threshold"
 	./adv_diff_cg_supg -dm_plex_simplex 0 -dm_refine 2 -pc_type air -ksp_max_it 4 -cf_split_redblack 1 -pc_air_strong_threshold 0
 	./adv_diff_cg_supg -dm_plex_simplex 0 -dm_refine 2 -adv_diff_petscspace_degree 2 -pc_type air -ksp_max_it 4 -cf_split_redblack 2
@@ -1942,8 +1952,14 @@ else
 	$(MPIEXEC) -n 4 ./adv_dg_upwind -dm_plex_simplex 0 -dm_plex_box_faces 8,8 -dm_refine 1 -pc_type air -ksp_max_it 4 \
 	 -cf_split_redblack 2 -pc_air_processor_agglom 0
 	$(MPIEXEC) -n 2 ./adv_diff_cg_supg -dm_plex_simplex 0 -dm_refine 2 -pc_type air -ksp_max_it 4 -cf_split_redblack 1 -pc_air_strong_threshold 0
-	$(MPIEXEC) -n 3 ./adv_dg_upwind -dm_plex_simplex 0 -dm_plex_box_faces 8,8 -dm_refine 1 -pc_type air -ksp_max_it 3 -cf_split_dg_face
-	$(MPIEXEC) -n 2 ./adv_dg_upwind -dm_plex_filename data/square_unstruc.msh -pc_type air -ksp_max_it 4 -cf_split_dg_face
+	$(MPIEXEC) -n 3 ./adv_dg_upwind -dm_plex_simplex 0 -dm_plex_box_faces 8,8 -dm_refine 1 -pc_type air -ksp_max_it 3 -cf_split_dg face
+	$(MPIEXEC) -n 2 ./adv_dg_upwind -dm_plex_filename data/square_unstruc.msh -pc_type air -ksp_max_it 4 -cf_split_dg face
+	$(MPIEXEC) -n 3 ./adv_dg_upwind -dm_plex_simplex 0 -dm_plex_box_faces 8,8 -dm_refine 1 -pc_type air -ksp_max_it 4 -cf_split_dg cells
+	$(MPIEXEC) -n 3 ./adv_dg_upwind -dm_plex_simplex 0 -dm_plex_box_faces 8,8 -dm_refine 1 -pc_type air -ksp_max_it 4 -cf_split_dg face_traces \
+	 -pc_air_processor_agglom 0
+	$(MPIEXEC) -n 2 ./adv_dg_upwind -dm_plex_filename data/square_unstruc.msh -pc_type air -ksp_max_it 4 -cf_split_dg cells
+	$(MPIEXEC) -n 2 ./adv_dg_upwind -dm_plex_filename data/cube_unstruc.msh -pc_type air -ksp_max_it 4 -cf_split_dg face_traces \
+	 -pc_air_processor_agglom 0
 	$(MPIEXEC) -n 3 ./adv_diff_cg_supg -dm_plex_simplex 0 -dm_plex_box_faces 8,8 -dm_refine 1 -adv_diff_petscspace_degree 2 -pc_type air \
 	 -ksp_max_it 5 -cf_split_redblack 1
 	@echo "Test processor agglomeration with the device partitioner in parallel"
