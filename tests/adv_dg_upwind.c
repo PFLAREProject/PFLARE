@@ -14,9 +14,10 @@
       Can read a gmsh file with          -dm_plex_filename
       Can specify basis function order   -adv_diff_petscspace_degree
       Specify inflow of 1 on bottom face -bottom_only_inflow_one
-      Give PCAIR a CF splitting built from    -cf_split_dg face|cells|cells_random|face_traces
+      Give PCAIR a CF splitting built from    -cf_split_dg face|cells|cells_random|face_traces|face_exact|cells_exact
         the cell graph of the matrix (any mesh, steady solve only, Aff = I with -diag_scale),
-        see dg_cf_graph.h; -cf_split_dg_view prints the F point counts
+        see dg_cf_graph.h; -cf_split_dg_levels n sets the exact levels for face_exact|cells_exact (serial),
+        -cf_split_dg_view prints the F point counts
       Give PCAIR a red-black CF splitting -cf_split_redblack n
         on the top n levels (quad/hex only, steady solve only, n = 1, or 2 in 2D), see redblack_cf.h
       Can write out vtk solution with    -write_vtk

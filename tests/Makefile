@@ -1098,6 +1098,12 @@ run_tests_no_load_serial:
 	./adv_dg_upwind -dm_plex_filename data/square_unstruc.msh -pc_type air -ksp_max_it 4 -cf_split_dg cells
 	./adv_dg_upwind -dm_plex_filename data/square_unstruc.msh -pc_type air -ksp_max_it 4 -cf_split_dg face_traces
 	./adv_dg_upwind -dm_plex_filename data/cube_unstruc.msh -pc_type air -ksp_max_it 4 -cf_split_dg cells
+	@echo "Test AIRG with DG advection and exact CF splittings built from the cell graph on several levels"
+	./adv_dg_upwind -dm_plex_simplex 0 -dm_refine 2 -pc_type air -ksp_max_it 3 -cf_split_dg face_exact -cf_split_dg_levels 10
+	./adv_dg_upwind -dm_plex_simplex 0 -dm_plex_dim 3 -dm_plex_box_faces 4,4,4 -pc_type air -ksp_max_it 3 -cf_split_dg face_exact
+	./adv_dg_upwind -dm_plex_filename data/square_unstruc.msh -pc_type air -ksp_max_it 3 -cf_split_dg cells_exact -cf_split_dg_levels 10
+	./adv_dg_upwind -dm_plex_filename data/cube_unstruc.msh -adv_dg_petscspace_degree 2 -pc_type air -ksp_max_it 4 \
+	 -cf_split_dg face_exact -cf_split_dg_levels 5
 	@echo "Test AIRG with SUPG CG advection and a red-black CF splitting given, where Aff isn't diagonal even with a zero strong threshold"
 	./adv_diff_cg_supg -dm_plex_simplex 0 -dm_refine 2 -pc_type air -ksp_max_it 4 -cf_split_redblack 1 -pc_air_strong_threshold 0
 	./adv_diff_cg_supg -dm_plex_simplex 0 -dm_refine 2 -adv_diff_petscspace_degree 2 -pc_type air -ksp_max_it 4 -cf_split_redblack 2
