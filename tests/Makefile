@@ -180,7 +180,9 @@ run_tests_load_serial:
 	@echo "Test PMISR DDC keeps F points when Aff is diagonal to round-off"
 	./ex6 -f data/annulus_rot_dg1 -b_in_f 0 -ksp_pc_side right -ksp_max_it 3
 	@echo "Test PMISR DDC only swaps the given fraction when every F point has the same diagonal dominance ratio"
-	./ex6 -f data/pairs_uniform_400 -b_in_f 0 -ksp_pc_side right -ksp_max_it 5
+	./ex6 -f data/pairs_uniform_400 -b_in_f 0 -ksp_pc_side right -ksp_max_it 3
+	@echo "Test PMISR DDC swaps every F point with a diagonal dominance ratio above one"
+	./ex6 -f data/pairs_mixed_400 -b_in_f 0 -ksp_pc_side right -ksp_max_it 5
 #
 	@echo ""
 	@echo "Test AIRG with GMRES polynomials in indefinite problem with zero diagonals"
@@ -287,7 +289,9 @@ else
 	@echo "Test PMISR DDC keeps F points when Aff is diagonal to round-off in parallel"
 	$(MPIEXEC) -n 2 ./ex6 -f data/annulus_rot_dg1 -b_in_f 0 -ksp_pc_side right -ksp_max_it 3
 	@echo "Test PMISR DDC only swaps the given fraction when every F point has the same diagonal dominance ratio in parallel"
-	$(MPIEXEC) -n 2 ./ex6 -f data/pairs_uniform_400 -b_in_f 0 -ksp_pc_side right -ksp_max_it 5
+	$(MPIEXEC) -n 2 ./ex6 -f data/pairs_uniform_400 -b_in_f 0 -ksp_pc_side right -ksp_max_it 3
+	@echo "Test PMISR DDC swaps every F point with a diagonal dominance ratio above one in parallel"
+	$(MPIEXEC) -n 2 ./ex6 -f data/pairs_mixed_400 -b_in_f 0 -ksp_pc_side right -ksp_max_it 5
 #
 	@echo "Test power basis GMRES polynomials order 10 matrix-free on the badly scaled market matrix problem bcsstk19 in parallel"
 	$(MPIEXEC) -n 2 ./ex6 -b_in_f 0 -f data/bcsstk19 -mat_partitioning_type current -pc_type pflareinv -pc_pflareinv_type power -pc_pflareinv_poly_order 10 -pc_pflareinv_matrix_free -ksp_norm_type unpreconditioned -ksp_max_it 25
@@ -2427,14 +2431,14 @@ run_tests_medium_serial:
 	@echo "Test AIRG with adaptive backward-Euler TS with upwind DG FEM in 2D with quads and a diagonal update, where the time step grows"
 	$(SKIP_SINGLE) ./adv_dg_upwind -dm_plex_simplex 0 -dm_refine 4 -pc_type air -pc_air_smooth_type fc -ksp_rtol $(KSP_RTOL) \
 	 -ksp_max_it 500 -ts_max_snes_failures -1 -time_depend -ts_time_step 1e-3 -ts_max_time 2 -ts_adapt_type basic \
-	 -bottom_only_inflow_one -pc_air_diag_update -max_total_its 3200
+	 -bottom_only_inflow_one -pc_air_diag_update -max_total_its 4400
 	./adv_dg_upwind -dm_plex_simplex 0 -dm_refine 4 -pc_type air -pc_air_smooth_type fc -ksp_rtol $(KSP_RTOL) \
 	 -ksp_max_it 500 -ts_max_snes_failures -1 -time_depend -ts_time_step 1e-3 -ts_max_time 2 -ts_adapt_type basic \
-	 -bottom_only_inflow_one -pc_air_diag_update -pc_air_matrix_free_polys -max_total_its 3200
+	 -bottom_only_inflow_one -pc_air_diag_update -pc_air_matrix_free_polys -max_total_its 4400
 	@echo "Test AIRG with adaptive backward-Euler TS with upwind DG FEM in 2D with quads and a diagonal update with scaled polynomials, where the time step grows"
 	./adv_dg_upwind -dm_plex_simplex 0 -dm_refine 4 -pc_type air -pc_air_smooth_type fc -ksp_rtol $(KSP_RTOL) -ksp_pc_side right \
 	 -ksp_max_it 500 -ts_max_snes_failures -1 -time_depend -ts_time_step 1e-3 -ts_max_time 2 -ts_adapt_type basic \
-	 -bottom_only_inflow_one -pc_air_diag_update -pc_air_diag_scale_polys -pc_air_coarsest_diag_scale_polys -max_total_its 3500
+	 -bottom_only_inflow_one -pc_air_diag_update -pc_air_diag_scale_polys -pc_air_coarsest_diag_scale_polys -max_total_its 4400
 	@echo "Test AIRG with adaptive backward-Euler TS with upwind FD advection, built at the largest time step, and stored coefficients for bands of the time step"
 	./adv_diff_fd_ts -da_grid_x 100 -da_grid_y 100 -pc_type air -pc_air_smooth_type fc -ksp_rtol $(KSP_RTOL) \
 	 -ksp_max_it 500 -ts_max_snes_failures -1 -ts_adapt_type basic -ts_time_step 1e-3 -ts_max_time 2 -verify_solution \
@@ -2445,7 +2449,7 @@ run_tests_medium_serial:
 	@echo "Test AIRG with adaptive backward-Euler TS with upwind DG FEM in 2D with quads, built at the largest time step, and stored coefficients for bands of the time step"
 	./adv_dg_upwind -dm_plex_simplex 0 -dm_refine 4 -pc_type air -pc_air_smooth_type fc -ksp_rtol $(KSP_RTOL) \
 	 -ksp_max_it 500 -ts_max_snes_failures -1 -time_depend -ts_time_step 1e-3 -ts_max_time 2 -ts_adapt_type basic \
-	 -bottom_only_inflow_one -pc_air_diag_update -pc_setup_dt 0.7 -ts_adapt_dt_max 0.7 -max_total_its 3000 \
+	 -bottom_only_inflow_one -pc_air_diag_update -pc_setup_dt 0.7 -ts_adapt_dt_max 0.7 -max_total_its 3600 \
 	 -pc_air_diag_scale_polys -pc_air_coarsest_diag_scale_polys -dt_bands 2 -dt_bands_check \
 	 -pc_air_inverse_type newton_no_extra -pc_air_coarsest_inverse_type newton_no_extra \
 	 -pc_air_matrix_free_polys -pc_air_coarsest_matrix_free_polys
@@ -2470,7 +2474,7 @@ else
 	@set -e; for size in 100 200 400 800; do \
 		echo "--- Testing size = $$size x $$size ---"; \
 		$(MPIEXEC) -n 2 ./adv_diff_fd -da_grid_x $$size -da_grid_y $$size -pc_type air -ksp_pc_side right \
-	    -ksp_rtol $(KSP_RTOL) -ksp_atol 1e-50 -pc_air_a_lump -pc_air_a_drop 1e-5 -pc_air_strong_threshold 0.99 -ksp_max_it 6 \
+	    -ksp_rtol $(KSP_RTOL) -ksp_atol 1e-50 -pc_air_a_lump -pc_air_a_drop 1e-5 -pc_air_strong_threshold 0.99 -ksp_max_it 7 \
 		 -unit_velocity 0; \
 	done
 #
@@ -2573,11 +2577,11 @@ else
 	@echo "Test AIRG with adaptive backward-Euler TS with upwind DG FEM in 2D with quads and a diagonal update, where the time step grows, in parallel"
 	$(SKIP_SINGLE) $(MPIEXEC) -n 2 ./adv_dg_upwind -dm_plex_simplex 0 -dm_refine 4 -pc_type air -pc_air_smooth_type fc \
 	 -ksp_rtol $(KSP_RTOL) -ksp_max_it 500 -ts_max_snes_failures -1 -time_depend -ts_time_step 1e-3 -ts_max_time 2 \
-	 -ts_adapt_type basic -bottom_only_inflow_one -pc_air_diag_update -max_total_its 3200
+	 -ts_adapt_type basic -bottom_only_inflow_one -pc_air_diag_update -max_total_its 4400
 	@echo "Test AIRG with adaptive backward-Euler TS with upwind DG FEM in 2D with quads and a diagonal update with scaled polynomials, where the time step grows, in parallel"
 	$(MPIEXEC) -n 2 ./adv_dg_upwind -dm_plex_simplex 0 -dm_refine 4 -pc_type air -pc_air_smooth_type fc \
 	 -ksp_rtol $(KSP_RTOL) -ksp_pc_side right -ksp_max_it 500 -ts_max_snes_failures -1 -time_depend -ts_time_step 1e-3 -ts_max_time 2 \
-	 -ts_adapt_type basic -bottom_only_inflow_one -pc_air_diag_update -pc_air_diag_scale_polys -pc_air_coarsest_diag_scale_polys -max_total_its 3500
+	 -ts_adapt_type basic -bottom_only_inflow_one -pc_air_diag_update -pc_air_diag_scale_polys -pc_air_coarsest_diag_scale_polys -max_total_its 4400
 	@echo "Test AIRG with adaptive backward-Euler TS with upwind FD advection, built at the largest time step, and stored coefficients for bands of the time step in parallel"
 	$(MPIEXEC) -n 2 ./adv_diff_fd_ts -da_grid_x 100 -da_grid_y 100 -pc_type air -pc_air_smooth_type fc -ksp_rtol $(KSP_RTOL) \
 	 -ksp_max_it 500 -ts_max_snes_failures -1 -ts_adapt_type basic -ts_time_step 1e-3 -ts_max_time 2 -verify_solution \
@@ -2588,7 +2592,7 @@ else
 	@echo "Test AIRG with adaptive backward-Euler TS with upwind DG FEM in 2D with quads, built at the largest time step, and stored coefficients for bands of the time step in parallel"
 	$(MPIEXEC) -n 2 ./adv_dg_upwind -dm_plex_simplex 0 -dm_refine 4 -pc_type air -pc_air_smooth_type fc -ksp_rtol $(KSP_RTOL) \
 	 -ksp_max_it 500 -ts_max_snes_failures -1 -time_depend -ts_time_step 1e-3 -ts_max_time 2 -ts_adapt_type basic \
-	 -bottom_only_inflow_one -pc_air_diag_update -pc_setup_dt 0.7 -ts_adapt_dt_max 0.7 -max_total_its 3000 \
+	 -bottom_only_inflow_one -pc_air_diag_update -pc_setup_dt 0.7 -ts_adapt_dt_max 0.7 -max_total_its 3600 \
 	 -pc_air_diag_scale_polys -pc_air_coarsest_diag_scale_polys -dt_bands 2 -dt_bands_check \
 	 -pc_air_inverse_type newton_no_extra -pc_air_coarsest_inverse_type newton_no_extra \
 	 -pc_air_matrix_free_polys -pc_air_coarsest_matrix_free_polys

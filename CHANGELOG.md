@@ -6,6 +6,12 @@ for earlier changes please see the git history.
 
 ## Unreleased
 
+- Behaviour change: the DDC in the `pmisr_ddc` CF splitting now swaps only the fraction of
+  local F points given by `-pc_air_ddc_fraction` (and always every row with a diagonal
+  dominance ratio greater than 1). It used to swap every row in the same bin of ratios, which
+  could be most of the F points if many rows had the same ratio, e.g., on structured grids.
+  This gives cheaper hierarchies, but some problems need more iterations; increase
+  `-pc_air_ddc_fraction` to coarsen more slowly
 - New `newton_adaptive` inverse type for PCPFLAREINV and PCAIR: a Newton basis
   GMRES polynomial that drops any degree that does not reduce the residual and
   only adds extra roots where they do not make the polynomial worse
