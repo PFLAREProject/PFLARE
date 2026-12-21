@@ -220,6 +220,7 @@ export TEST_TARGETS = ex12f \
 		  pcair_reuse_amount_range \
 		  comm_self_then_world \
 		  pmisr_nonsymmetric \
+		  ddc_fraction_ties \
 		  leja_ordering \
 		  newton_root_clustering
 # Include kokkos examples

@@ -81,6 +81,23 @@ TESTS = [
         ],
         4,
     ),
+    (
+        # Degree 1 on quads gives tied DDC ratios in almost every F row,
+        # which used to make the DDC swap nearly every F point to C
+        "adv_dg_upwind 2D quads degree 1 (16x16)",
+        [
+            "./adv_dg_upwind",
+            "-dm_plex_simplex", "0",
+            "-dm_plex_box_faces", "16,16",
+            "-adv_dg_petscspace_degree", "1",
+            "-pc_type", "air",
+            "-ksp_type", "richardson", "-ksp_norm_type", "unpreconditioned",
+            "-ksp_max_it", "6",
+            "-ksp_monitor",
+            "-pc_air_print_stats_timings",
+        ],
+        6,
+    ),
 ]
 
 
