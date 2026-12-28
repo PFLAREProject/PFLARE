@@ -439,7 +439,7 @@ install: all
 
 install_python:
 	@if ls python/pflare_defs.cpython-*.so >/dev/null 2>&1; then \
-		PYVER=$${PYVER:-$$(python -c "import sys;print(f'{sys.version_info[0]}.{sys.version_info[1]}')" 2>/dev/null || echo "3.11")}; \
+		PYVER=$${PYVER:-$$($(PYTHON) -c "import sys;print(f'{sys.version_info[0]}.{sys.version_info[1]}')")} || exit 1; \
 		SITELIB_INSTALL="$(DESTDIR)$(PREFIX)/lib/python$${PYVER}/site-packages"; \
 		$(INSTALL) -d "$$SITELIB_INSTALL"; \
 		$(INSTALL_PROG) python/pflare_defs.cpython-*.so "$$SITELIB_INSTALL/"; \
