@@ -202,7 +202,7 @@ int main(int argc, char **argv)
   PetscCall(DMSetFromOptions(da));
   PetscCall(DMSetUp(da));
 
-  PetscCall(DMCreateMatrix(da, &L));
+  PetscCall(DMCreateMatrices(da, &L, NULL));
   PetscCall(ComputeMat(da, L, alpha));
   PetscCall(MatCreateVecs(L, &x, &b));
   PetscCall(VecDuplicate(x, &d_vec));

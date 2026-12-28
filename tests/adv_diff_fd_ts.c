@@ -178,7 +178,7 @@ int main(int argc, char **argv)
   PetscCall(DMSetMatrixPreallocateOnly(da, PETSC_TRUE));
   PetscCall(DMSetUp(da));
 
-  PetscCall(DMCreateMatrix(da, &ctx.L));
+  PetscCall(DMCreateMatrices(da, &ctx.L, NULL));
   PetscCall(DMCreateGlobalVector(da, &x));
   PetscCall(VecDuplicate(x, &ctx.m_diag));
   PetscCall(VecDuplicate(x, &ctx.b));
