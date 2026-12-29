@@ -1259,6 +1259,18 @@ run_tests_no_load_serial:
 	 -ksp_type richardson -ksp_norm_type unpreconditioned -ksp_max_it 4 -pc_air_a_lump
 #
 	@echo ""
+	@echo "Test AIRG with SUPG CG FEM in 2D with quads stretched along the flow"
+	./adv_diff_cg_supg -dm_plex_simplex 0 -dm_plex_box_faces 10,320 -u 1 -v 0.05 -pc_type air \
+	 -ksp_type richardson -ksp_norm_type unpreconditioned -ksp_rtol $(KSP_RTOL) -ksp_atol 1e-50 -pc_air_a_lump \
+	 -pc_air_strong_threshold 0.99 -ksp_max_it 8
+#
+	@echo ""
+	@echo "Test AIRG with SUPG CG FEM in 2D with triangles stretched along the flow"
+	./adv_diff_cg_supg -dm_plex_simplex 0 -dm_plex_box_faces 10,320 -dm_refine 1 -dm_plex_transform_type refine_tosimplex -u 1 -v 0.05 -pc_type air \
+	 -ksp_type richardson -ksp_norm_type unpreconditioned -ksp_rtol $(KSP_RTOL) -ksp_atol 1e-50 -pc_air_a_lump \
+	 -pc_air_strong_threshold 0.99 -ksp_max_it 8
+#
+	@echo ""
 	@echo "Test AIRG with upwind DG FEM in 3D with tets"
 	./adv_dg_upwind -dm_plex_filename data/cube_unstruc.msh \
 	 -pc_type air -pc_air_a_lump \
@@ -2050,6 +2062,18 @@ else
 	@echo "Test AIRG with SUPG CG FEM in 3D unstructured tets in parallel"
 	$(MPIEXEC) -n 2 ./adv_diff_cg_supg -dm_plex_filename data/cube_unstruc.msh -pc_type air \
 	 -ksp_type richardson -ksp_norm_type unpreconditioned -ksp_max_it 4 -pc_air_a_lump
+#
+	@echo ""
+	@echo "Test AIRG with SUPG CG FEM in 2D with quads stretched along the flow in parallel"
+	$(MPIEXEC) -n 2 ./adv_diff_cg_supg -dm_plex_simplex 0 -dm_plex_box_faces 10,320 -u 1 -v 0.05 -pc_type air \
+	 -ksp_type richardson -ksp_norm_type unpreconditioned -ksp_rtol $(KSP_RTOL) -ksp_atol 1e-50 -pc_air_a_lump \
+	 -pc_air_strong_threshold 0.99 -ksp_max_it 8
+#
+	@echo ""
+	@echo "Test AIRG with SUPG CG FEM in 2D with triangles stretched along the flow in parallel"
+	$(MPIEXEC) -n 2 ./adv_diff_cg_supg -dm_plex_simplex 0 -dm_plex_box_faces 10,320 -dm_refine 1 -dm_plex_transform_type refine_tosimplex -u 1 -v 0.05 -pc_type air \
+	 -ksp_type richardson -ksp_norm_type unpreconditioned -ksp_rtol $(KSP_RTOL) -ksp_atol 1e-50 -pc_air_a_lump \
+	 -pc_air_strong_threshold 0.99 -ksp_max_it 8
 #
 	@echo ""
 	@echo "Test AIRG with upwind DG FEM in 3D with tets in parallel"
