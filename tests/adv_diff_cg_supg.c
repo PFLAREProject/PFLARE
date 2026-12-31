@@ -50,6 +50,7 @@ typedef struct {
 // Helper function to compute velocity at a point
 // constants[0] is alpha, constants[1-3] are constant velocity, constants[4] is curved flag (1.0 if curved)
 // and constant[5] is velocity normalisation flag (1.0 if normalise)
+// constants[6] is the cell type flag (1.0 if tri/tet, 0.0 if quad/hex), used by ComputeFlowLength
 static inline void GetVelocity(PetscInt dim, const PetscScalar constants[], const PetscReal x[], PetscReal v[])
 {
   if (constants[4] == 1.0) {
@@ -86,11 +87,33 @@ static inline void GetVelocity(PetscInt dim, const PetscScalar constants[], cons
   }
 }
 
+// Helper function to compute the length of a cell along the flow, ie the longest line in the direction
+// of v that fits in the cell. On cells stretched along the flow this is much longer than V^(1/d),
+// which would give too little stabilisation.
+// invJ is the inverse Jacobian of the map from the PETSc reference cell, which is [-1,1]^d
+// for quad/hex and the simplex with vertices at -1 and 1 for tri/tet
+static inline PetscReal ComputeFlowLength(PetscInt dim, const PetscScalar invJ[], PetscBool simplex, const PetscReal v[], PetscReal v_mag)
+{
+  PetscReal sum = 0.0, sum_abs = 0.0, max_abs = 0.0;
+  PetscInt  d, c;
+
+  for (d = 0; d < dim; ++d) {
+    // How fast reference coordinate d changes per unit length along the flow
+    PetscReal rate = 0.0;
+    for (c = 0; c < dim; ++c) rate += PetscRealPart(invJ[d * dim + c]) * v[c] / v_mag;
+    sum += rate;
+    sum_abs += PetscAbsReal(rate);
+    max_abs = PetscMax(max_abs, PetscAbsReal(rate));
+  }
+  // The barycentric coordinates of tri/tet change at rate/2 and -sum/2
+  return simplex ? 4.0 / (sum_abs + PetscAbsReal(sum)) : 2.0 / max_abs;
+}
+
 // Helper function to compute the SUPG stabilization parameter tau
-static inline PetscErrorCode ComputeSUPGStabilization(PetscInt dim, PetscReal h, PetscReal alpha, const PetscReal v[], PetscReal *tau)
+static inline PetscErrorCode ComputeSUPGStabilization(PetscInt dim, const PetscScalar invJ[], PetscBool simplex, PetscReal alpha, const PetscReal v[], PetscReal *tau)
 {
   PetscReal v_mag = 0.0;
-  PetscReal Pe, xi;
+  PetscReal h, Pe, xi;
   PetscInt  d;
 
   PetscFunctionBeginUser;
@@ -100,6 +123,7 @@ static inline PetscErrorCode ComputeSUPGStabilization(PetscInt dim, PetscReal h,
   if (v_mag < 1.e-12) {
     *tau = 0.0;
   } else {
+    h = ComputeFlowLength(dim, invJ, simplex, v, v_mag);
     // Peclet number: Pe = |v|*h / (2*alpha)
     if (alpha < 1.e-12) { // Handle pure advection
       Pe = 1.0e12;
@@ -165,7 +189,7 @@ static void advection_diffusion_f0(PetscInt dim, PetscInt Nf, PetscInt NfAux, co
 static void advection_diffusion_f1_supg(PetscInt dim, PetscInt Nf, PetscInt NfAux, const PetscInt uOff[], const PetscInt uOff_x[], const PetscScalar u[], const PetscScalar u_t[], const PetscScalar u_x[], const PetscInt aOff[], const PetscInt aOff_x[], const PetscScalar a[], const PetscScalar a_t[], const PetscScalar a_x[], PetscReal t, const PetscReal x[], PetscInt numConstants, const PetscScalar constants[], PetscScalar f1[])
 {
   const PetscReal  alpha = constants[0];
-  const PetscReal  h     = a[0]; // Cell size from auxiliary field
+  const PetscBool  simplex = constants[6] == 1.0 ? PETSC_TRUE : PETSC_FALSE;
   
   // Get velocity field
   PetscReal v[3];
@@ -174,8 +198,7 @@ static void advection_diffusion_f1_supg(PetscInt dim, PetscInt Nf, PetscInt NfAu
   PetscReal        tau, v_dot_grad_u = 0.0;
   PetscInt         d;
 
-  //printf("h = %g\n", (double)h);
-  PetscCallAbort(PETSC_COMM_SELF, ComputeSUPGStabilization(dim, h, alpha, v, &tau));
+  PetscCallAbort(PETSC_COMM_SELF, ComputeSUPGStabilization(dim, a, simplex, alpha, v, &tau));
   //printf("tau = %g\n", (double)tau);
   for (d = 0; d < dim; ++d) v_dot_grad_u += v[d] * u_x[d];
 
@@ -199,7 +222,7 @@ static void g1_jacobian_advection_term(PetscInt dim, PetscInt Nf, PetscInt NfAux
 static void g3_jacobian_diffusion_term_supg(PetscInt dim, PetscInt Nf, PetscInt NfAux, const PetscInt uOff[], const PetscInt uOff_x[], const PetscScalar u[], const PetscScalar u_t[], const PetscScalar u_x[], const PetscInt aOff[], const PetscInt aOff_x[], const PetscScalar a[], const PetscScalar a_t[], const PetscScalar a_x[], PetscReal t, PetscReal u_tShift, const PetscReal x[], PetscInt numConstants, const PetscScalar constants[], PetscScalar g3[])
 {
   const PetscReal  alpha = constants[0];
-  const PetscReal  h     = a[0]; // Cell size from auxiliary field
+  const PetscBool  simplex = constants[6] == 1.0 ? PETSC_TRUE : PETSC_FALSE;
   
   // Get velocity field
   PetscReal v[3];
@@ -208,7 +231,7 @@ static void g3_jacobian_diffusion_term_supg(PetscInt dim, PetscInt Nf, PetscInt 
   PetscReal        tau;
   PetscInt         d, c;
 
-  PetscCallAbort(PETSC_COMM_SELF, ComputeSUPGStabilization(dim, h, alpha, v, &tau));
+  PetscCallAbort(PETSC_COMM_SELF, ComputeSUPGStabilization(dim, a, simplex, alpha, v, &tau));
 
   // g3[d,c] = d(f1[d])/d(u_x[c]) = alpha * delta_dc + tau * v[d] * v[c]
   for (d = 0; d < dim; ++d) {
@@ -374,7 +397,12 @@ static PetscErrorCode SetupPrimalProblem(DM dm, AppCtx *options)
 
   /* Setup constants that get passed into the FEM functions*/
   {
-    PetscScalar constants[6];
+    PetscScalar    constants[7];
+    DMPolytopeType ct;
+    PetscInt       cStart;
+
+    PetscCall(DMPlexGetHeightStratum(dm, 0, &cStart, NULL));
+    PetscCall(DMPlexGetCellType(dm, cStart, &ct));
 
     constants[0] = options->alpha;
     constants[1] = options->advection_velocity[0];
@@ -382,24 +410,29 @@ static PetscErrorCode SetupPrimalProblem(DM dm, AppCtx *options)
     constants[3] = options->advection_velocity[2];
     constants[4] = options->curved_velocity ? 1.0 : 0.0;  // 1.0 indicates curved velocity
     constants[5] = options->unit_velocity ? 1.0 : 0.0;    // 1.0 indicates unit velocity normalization
-    PetscCall(PetscDSSetConstants(ds, 6, constants));
+    constants[6] = DMPolytopeTypeGetNumVertices(ct) == dim + 1 ? 1.0 : 0.0; // 1.0 indicates tri/tet
+    PetscCall(PetscDSSetConstants(ds, 7, constants));
   }
 
   PetscFunctionReturn(PETSC_SUCCESS);
 }
 
-// Sets up the auxiliary DM and vector for characteristic length (h)
-// We stabilize with a scaled version of the element volume - very simple
+// Sets up the auxiliary DM and vector for the SUPG stabilisation
+// We store the inverse Jacobian of each cell, as the length of a cell along the flow
+// depends on the velocity, which can vary within a cell
 static PetscErrorCode SetupSUPG(DM dm)
 {
   DM           aux_dm;
   PetscDS      ds;
   PetscSection  aux_section; // The section for the auxiliary data
   PetscFE      fe, fe_aux;
-  Vec          h_vec;
-  PetscScalar *h_arr;
+  Vec          invJ_vec;
+  PetscScalar *invJ_arr;
   PetscInt     dim, c, cStart = 0, cEnd, zero = 0;
   DMPolytopeType ct;
+  PetscBool       simplex;
+  PetscQuadrature centroid;
+  PetscReal      *point, *weight;
 
   PetscFunctionBeginUser;
   // Get the quadrature rule from the main field's FE
@@ -414,9 +447,11 @@ static PetscErrorCode SetupSUPG(DM dm)
   PetscCall(DMPlexGetHeightStratum(dm, 0, &cStart, &cEnd));
   PetscCall(DMPlexGetCellType(dm, cStart, &ct));
 
-  // Create a P0 FE space and FORCE it to use the main field's quadrature
-  PetscCall(PetscFECreateLagrangeByCell(PETSC_COMM_SELF, dim, 1, ct, zero, PETSC_DETERMINE, &fe_aux));
-  PetscCall(PetscObjectSetName((PetscObject)fe_aux, "h"));
+  simplex = DMPolytopeTypeGetNumVertices(ct) == dim + 1 ? PETSC_TRUE : PETSC_FALSE;
+
+  // Create a P0 FE space, with one component per entry of the inverse Jacobian, and FORCE it to use the main field's quadrature
+  PetscCall(PetscFECreateLagrangeByCell(PETSC_COMM_SELF, dim, dim * dim, ct, zero, PETSC_DETERMINE, &fe_aux));
+  PetscCall(PetscObjectSetName((PetscObject)fe_aux, "invJ"));
   PetscCall(PetscFECopyQuadrature(fe, fe_aux));
 
    // Set this FE in the auxiliary DM
@@ -424,27 +459,36 @@ static PetscErrorCode SetupSUPG(DM dm)
   PetscCall(PetscFEDestroy(&fe_aux));
   // Create the DS for the auxiliary DM
   PetscCall(DMCreateDS(aux_dm));
-  // Create a local vector to hold the cell-size data
-  PetscCall(DMCreateLocalVector(aux_dm, &h_vec));
-  PetscCall(PetscObjectSetName((PetscObject)h_vec, "h"));
+  // Create a local vector to hold the inverse Jacobians
+  PetscCall(DMCreateLocalVector(aux_dm, &invJ_vec));
+  PetscCall(PetscObjectSetName((PetscObject)invJ_vec, "invJ"));
   PetscCall(DMGetLocalSection(aux_dm, &aux_section));
+
+  // Take the Jacobian at the centre of the cell, it is only constant on affine cells
+  PetscCall(PetscMalloc1(dim, &point));
+  PetscCall(PetscMalloc1(1, &weight));
+  for (PetscInt d = 0; d < dim; ++d) point[d] = simplex ? 2.0 / (dim + 1) - 1.0 : 0.0;
+  weight[0] = 1.0;
+  // This takes ownership of point and weight
+  PetscCall(PetscQuadratureCreate(PETSC_COMM_SELF, &centroid));
+  PetscCall(PetscQuadratureSetData(centroid, dim, 1, 1, point, weight));
+
   // Compute cell geometry and fill the vector
-  PetscCall(VecGetArray(h_vec, &h_arr));
+  PetscCall(VecGetArray(invJ_vec, &invJ_arr));
   for (c = cStart; c < cEnd; ++c) {
-    PetscReal vol;
+    PetscReal v0[3], J[9], invJ[9], detJ;
     PetscInt off;
-    PetscCall(DMPlexComputeCellGeometryFVM(dm, c, &vol, NULL, NULL));
+    PetscCall(DMPlexComputeCellGeometryFEM(dm, c, centroid, v0, J, invJ, &detJ));
     PetscCall(PetscSectionGetOffset(aux_section, c, &off));
-    //printf("Cell %d: vol = %g, off = %d\n", c, (double)vol, off);
-    // Characteristic length h = V^(1/d)
-    h_arr[off] = pow(vol, 1.0 / ((PetscReal)dim));
+    for (PetscInt d = 0; d < dim * dim; ++d) invJ_arr[off + d] = invJ[d];
   }
-  PetscCall(VecRestoreArray(h_vec, &h_arr));
+  PetscCall(VecRestoreArray(invJ_vec, &invJ_arr));
 
   // Set this vector as the source for auxiliary fields in the main DM's DS
-  PetscCall(DMSetAuxiliaryVec(dm, NULL, 0, 0, h_vec));
+  PetscCall(DMSetAuxiliaryVec(dm, NULL, 0, 0, invJ_vec));
   // Clean up
-  PetscCall(VecDestroy(&h_vec));
+  PetscCall(PetscQuadratureDestroy(&centroid));
+  PetscCall(VecDestroy(&invJ_vec));
   PetscCall(DMDestroy(&aux_dm));
   PetscFunctionReturn(PETSC_SUCCESS);
 }
