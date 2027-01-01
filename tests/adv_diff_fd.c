@@ -169,9 +169,9 @@ int main(int argc,char **argv)
   PetscCall(KSPSetDMActive(ksp, KSP_DMACTIVE_ALL, PETSC_FALSE));
 
   // Create empty matrix and vectors
-  PetscCall(DMCreateMatrix(da, &A));
+  PetscCall(DMCreateMatrices(da, &A, NULL));
   PetscCall(MatSetOption(A,MAT_IGNORE_ZERO_ENTRIES ,PETSC_TRUE));
-  // With DMSetMatrixPreallocateOnly, DMCreateMatrix leaves MAT_SORTED_FULL set, which makes every
+  // With DMSetMatrixPreallocateOnly, DMCreateMatrices leaves MAT_SORTED_FULL set, which makes every
   // MatSetValues call on a sequential matrix replace the whole row. ComputeMat adds the diffusion
   // and advection stencils to a row in separate calls, so turn it off
   PetscCall(MatSetOption(A, MAT_SORTED_FULL, PETSC_FALSE));
